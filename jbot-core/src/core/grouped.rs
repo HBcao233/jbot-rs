@@ -113,7 +113,7 @@ impl GroupedMedias {
         let ended = Arc::clone(&self.ended);
         let client = self.client.clone();
         let messages = self.messages.clone();
-        let peer_id = self.peer_id.clone();
+        let peer_id = self.peer_id;
 
         self.task = Some(tokio::spawn(async move {
             if messages.len() < 10 {
@@ -126,10 +126,10 @@ impl GroupedMedias {
             grouped_messages_handler(client.clone(), messages.clone()).await;
 
             let mut guard = peer_grouped_medias().lock().unwrap();
-            if let Some(current_group) = guard.get(&peer_id) {
-                if Arc::ptr_eq(&current_group.ended, &ended) {
-                    guard.remove(&peer_id);
-                }
+            if let Some(current_group) = guard.get(&peer_id)
+                && Arc::ptr_eq(&current_group.ended, &ended)
+            {
+                guard.remove(&peer_id);
             }
         }));
     }

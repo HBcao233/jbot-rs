@@ -62,9 +62,13 @@ pub async fn jbot_main() {
 
     let session = Arc::new(SqliteSession::open(SESSION_FILE).await.unwrap());
 
-    let mut connection_params = ConnectionParams::default();
-    connection_params.transport =
-        Box::new(|| Box::new(transport::Obfuscated::new(transport::Intermediate::new())));
+    let connection_params = ConnectionParams {
+        transport: Box::new(|| {
+            Box::new(transport::Obfuscated::new(transport::Intermediate::new()))
+        }),
+        ..Default::default()
+    };
+
     let SenderPool {
         runner,
         updates,

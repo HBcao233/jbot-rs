@@ -274,11 +274,10 @@ pub async fn get_media(key: &str) -> libsql::Result<Option<tl::enums::InputMedia
         })
     };
 
-    Ok(db
-        .fetch_one(
-            "SELECT * FROM medias WHERE key = :key LIMIT 1",
-            named_params! {":key": key},
-            map_row,
-        )
-        .await?)
+    db.fetch_one(
+        "SELECT * FROM medias WHERE key = :key LIMIT 1",
+        named_params! {":key": key},
+        map_row,
+    )
+    .await
 }

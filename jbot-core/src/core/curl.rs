@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use tokio::fs;
@@ -10,7 +11,9 @@ use wreq_util::Emulation;
 fn empty_callback(_downloaded: usize, _total: Option<usize>) {}
 
 pub fn get_client() -> wreq::ClientBuilder {
-    wreq::Client::builder().emulation(Emulation::Chrome137)
+    wreq::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .emulation(Emulation::Chrome137)
 }
 
 pub async fn stream_download(

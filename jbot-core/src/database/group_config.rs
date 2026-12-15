@@ -97,16 +97,15 @@ pub async fn get_config(peer_id: PeerId, key: &str) -> libsql::Result<Option<Str
     let db = Database::open().await?;
     let map_row = |row: libsql::Row| row.get::<String>(0);
 
-    Ok(db
-        .fetch_one(
-            "SELECT value FROM group_config WHERE peer_id = :peer_id AND key = :key LIMIT 1",
-            named_params! {
-                ":peer_id": peer_id,
-                ":key": key,
-            },
-            map_row,
-        )
-        .await?)
+    db.fetch_one(
+        "SELECT value FROM group_config WHERE peer_id = :peer_id AND key = :key LIMIT 1",
+        named_params! {
+            ":peer_id": peer_id,
+            ":key": key,
+        },
+        map_row,
+    )
+    .await
 }
 
 pub async fn set_config(peer_id: PeerId, key: &str, value: &str) -> libsql::Result<()> {

@@ -15,7 +15,7 @@ pub fn on_setup(_args: TokenStream, item: TokenStream) -> TokenStream {
     } = parse_macro_input!(item as ItemFn);
 
     if sig.asyncness.is_some() {
-        return syn::Error::new_spanned(&sig.fn_token, "#[on_setup] cannot be used to `async fn`")
+        return syn::Error::new_spanned(sig.fn_token, "#[on_setup] cannot be used to `async fn`")
             .to_compile_error()
             .into();
     }
@@ -41,7 +41,7 @@ pub fn on_interval(_args: TokenStream, item: TokenStream) -> TokenStream {
     } = parse_macro_input!(item as ItemFn);
 
     if sig.asyncness.is_none() {
-        return syn::Error::new_spanned(&sig.fn_token, "#[on_interval] must be used to `async fn`")
+        return syn::Error::new_spanned(sig.fn_token, "#[on_interval] must be used to `async fn`")
             .to_compile_error()
             .into();
     }
@@ -70,7 +70,7 @@ pub fn on_update(_args: TokenStream, item: TokenStream) -> TokenStream {
     } = parse_macro_input!(item as ItemFn);
 
     if sig.asyncness.is_none() {
-        return syn::Error::new_spanned(&sig.fn_token, "#[on_update] must be used to `async fn`")
+        return syn::Error::new_spanned(sig.fn_token, "#[on_update] must be used to `async fn`")
             .to_compile_error()
             .into();
     }
@@ -100,7 +100,7 @@ pub fn on_new_message(_args: TokenStream, item: TokenStream) -> TokenStream {
 
     if sig.asyncness.is_none() {
         return syn::Error::new_spanned(
-            &sig.fn_token,
+            sig.fn_token,
             "#[on_new_message] must be used to `async fn`",
         )
         .to_compile_error()
@@ -132,7 +132,7 @@ pub fn on_grouped_buttons(_args: TokenStream, item: TokenStream) -> TokenStream 
 
     if sig.asyncness.is_some() {
         return syn::Error::new_spanned(
-            &sig.fn_token,
+            sig.fn_token,
             "#[on_grouped_buttons] cannot be used to `async fn`",
         )
         .to_compile_error()

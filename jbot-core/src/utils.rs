@@ -45,9 +45,8 @@ pub fn is_video(document: &Document) -> bool {
     match document.raw.document.as_ref() {
         Some(tl::enums::Document::Document(d)) => {
             for attr in &d.attributes {
-                match attr {
-                    tl::enums::DocumentAttribute::Video(_) => return true,
-                    _ => {}
+                if let tl::enums::DocumentAttribute::Video(_) = attr {
+                    return true;
                 }
             }
             false

@@ -1,11 +1,14 @@
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::process::{ExitStatus, Output, Stdio};
+use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
-pub async fn get_duration(input: impl AsRef<OsStr>) -> Result<f64, Box<dyn std::error::Error>> {
+pub async fn get_duration(
+    input: impl AsRef<OsStr>,
+) -> Result<Duration, Box<dyn std::error::Error>> {
     let output: Output = Command::new("ffprobe")
         .args([
             "-v",
@@ -34,7 +37,7 @@ pub async fn get_duration(input: impl AsRef<OsStr>) -> Result<f64, Box<dyn std::
     }
 
     let duration: f64 = duration_str.parse()?;
-    Ok(duration)
+    Ok(Duration::from_secs_f64(duration))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -128,20 +131,19 @@ impl FFmpeg {
             stderr_buf.push_str(&line);
             stderr_buf.push('\n');
 
-            if total_ms.is_none() {
-                if let Some(duration) = parse_duration_line(&line) {
-                    total_ms = Some(duration);
-                }
+            if total_ms.is_none()
+                && let Some(duration) = parse_duration_line(&line)
+            {
+                total_ms = Some(duration);
             }
 
             if let Some(current_ms) = parse_progress_time(&line)
                 .or_else(|| parse_out_time_us(&line))
                 .or_else(|| parse_stats_time(&line))
+                && last_ms != Some(current_ms)
             {
-                if last_ms != Some(current_ms) {
-                    last_ms = Some(current_ms);
-                    callback(current_ms, total_ms);
-                }
+                last_ms = Some(current_ms);
+                callback(current_ms, total_ms);
             }
         }
 
