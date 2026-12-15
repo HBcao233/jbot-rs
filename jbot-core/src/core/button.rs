@@ -12,7 +12,6 @@ pub const fn const_hash(s: &str) -> [u8; 4] {
     hash.to_le_bytes()
 }
 
-#[cfg(test)]
 pub struct IdRecord {
     pub text: &'static str,
     pub hash: [u8; 4],
@@ -20,7 +19,6 @@ pub struct IdRecord {
     pub line: u32,
 }
 
-#[cfg(test)]
 #[linkme::distributed_slice]
 pub static ID_RECORDS: [IdRecord];
 
@@ -30,8 +28,8 @@ macro_rules! id {
         const HASH: [u8; 4] = ::jbot_core::core::button::const_hash($text);
 
         #[cfg(test)]
-        #[linkme::distributed_slice(::jbot_core::button::ID_RECORDS)]
-        static _RECORD: ::jbot_core::core::button::IdRecord = ::jbot_core::button::IdRecord {
+        #[linkme::distributed_slice(::jbot_core::core::button::ID_RECORDS)]
+        static _RECORD: ::jbot_core::core::button::IdRecord = ::jbot_core::core::button::IdRecord {
             text: $text,
             hash: HASH,
             file: file!(),
@@ -42,33 +40,38 @@ macro_rules! id {
     }};
 }
 
-#[cfg(test)]
-mod tests {
+/// The test must be runned at the crate which used the [`id`] macro,
+/// please add this code to your main.rs:
+///
+/// ```
+/// #[cfg(test)]
+/// mod tests {
+///     #[test]
+///     fn check_button_id_collisions() {
+///         jbot_core::core::button::check_button_id_collisions();
+///     }
+/// }
+/// ```
+pub fn check_button_id_collisions() {
     use std::collections::HashMap;
 
-    use super::*;
-
-    #[test]
-    fn check_id_collisions() {
-        // id!("yacxa");
-        // id!("glbvs");
-        let mut map = HashMap::new();
-
-        for record in ID_RECORDS {
-            if let Some(existing_record) = map.insert(record.hash, record) {
-                if existing_record.text != record.text {
-                    panic!(
-                        "发现不同id存在相同哈希值:\n\
-                        id1: \"{}\" in {}:{}\n\
-                        id2: \"{}\" in {}:{}",
-                        record.text,
-                        record.file,
-                        record.line,
-                        existing_record.text,
-                        existing_record.file,
-                        existing_record.line,
-                    );
-                }
+    let mut map = HashMap::new();
+    
+    println!("id records count: {}", ID_RECORDS.len());
+    for record in ID_RECORDS {
+        if let Some(existing_record) = map.insert(record.hash, record) {
+            if existing_record.text != record.text {
+                panic!(
+                    "Found ids with same hash:\n\
+                    id1: \"{}\" in {}:{}\n\
+                    id2: \"{}\" in {}:{}",
+                    record.text,
+                    record.file,
+                    record.line,
+                    existing_record.text,
+                    existing_record.file,
+                    existing_record.line,
+                );
             }
         }
     }

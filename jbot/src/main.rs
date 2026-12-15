@@ -15,3 +15,11 @@ fn main() {
 
     drop(guard);
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn check_button_id_collisions() {
+        jbot_core::core::button::check_button_id_collisions()
+    }
+}
