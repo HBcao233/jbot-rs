@@ -52,7 +52,7 @@ pub struct Image {
 #[derive(Debug, Deserialize)]
 pub struct Music {
     pub play_url: Addr,
-    pub duration: i32,
+    pub duration: u32,
     pub cover_thumb: Addr,
     pub title: String,
     pub author: String,

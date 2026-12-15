@@ -1,22 +1,27 @@
 mod abogus;
+mod buttons;
 mod data_source;
 mod types;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use grammers_client::Client;
-use grammers_client::media::InputMedia;
-use grammers_client::message::{InputMessage, Message};
+use grammers_client::media::{InputAudio, InputMedia, InputVideo, Uploaded};
+use grammers_client::message::{InputMessage, Message, ReplyMarkup};
+use grammers_client::update::{CallbackQuery, Update};
+use grammers_session::storages::SqliteSession;
 use grammers_session::types::{PeerKind, PeerRef};
 use grammers_tl_types as tl;
 use jbot_core::curl::{get_client, stream_download, stream_download_with_callback};
 use jbot_core::database as db;
-use jbot_core::progress::{Progress, ProgressHandle, ProgressStyle};
+use jbot_core::progress::{Progress, ProgressStyle};
 use jbot_core::utils::upload_file_with_progress;
 use regex::regex;
 use tracing::{error, info, warn};
 use wreq::redirect::Policy;
 
+use self::buttons::GetWatermarkVideoButton;
 use self::data_source::{get_aweme_detail, parse_msg};
 
 const HELP: &str = "Bilibili 解析。用法: /bili <url>";
@@ -91,9 +96,10 @@ async fn handler(client: Client, message: Arc<Message>) {
         }
 
         matched = true;
-        if let Err(e) = send_douyin(client.clone(), peer_ref, msg_id, aid).await {
-            error!("发送douyin失败: {e:?}");
-        }
+        match DouyinSender::create(client.clone(), peer_ref, Some(msg_id), aid).await {
+            Ok(sender) => sender.run().await,
+            Err(e) => error!("Failed to create DouyinSender: {e}"),
+        };
     }
 
     if !matched && starts_with_command {
@@ -109,492 +115,513 @@ async fn handler(client: Client, message: Arc<Message>) {
     }
 }
 
-async fn send_douyin(
-    client: Client,
-    peer_ref: PeerRef,
-    msg_id: i32,
-    aid: &str,
-) -> anyhow::Result<()> {
-    let prefix = format!("[douyin/{aid}]");
-    let mid = client
-        .send_message(
-            peer_ref,
-            InputMessage::new()
-                .text(format!("{prefix} 请等待..."))
-                .reply_to(Some(msg_id)),
-        )
-        .await?;
-    let Progress {
-        handle: bar,
-        runner,
-    } = Progress::new(mid);
-    let progress_task = tokio::spawn(runner.run());
+#[jbot_core::on_update]
+async fn callback_handler(client: Client, update: Update, _session: Arc<SqliteSession>) {
+    match update {
+        Update::CallbackQuery(callback) => {
+            let data = callback.data();
+            if let Some(aweme_id) = GetWatermarkVideoButton::from_data(data) {
+                return handle_get_watermark_video(client, callback, &aweme_id).await;
+            }
+        }
+        _ => {}
+    }
+}
 
-    let wreq_client = get_client().build()?;
-    let detail = match get_aweme_detail(&wreq_client, aid).await {
-        Ok(d) => d,
+async fn handle_get_watermark_video(client: Client, callback: CallbackQuery, aweme_id: &str) {
+    let peer_id = callback.peer_id();
+    let peer_ref = callback
+        .peer_ref()
+        .await
+        .unwrap_or(None)
+        .unwrap_or_else(|| peer_id.to_ambient_ref());
+    let msg_id = match &callback.raw {
+        tl::enums::Update::BotCallbackQuery(update) => Some(update.msg_id),
+        _ => None,
+    };
+
+    let sender = match DouyinSender::create(client.clone(), peer_ref, msg_id, aweme_id).await {
+        Ok(sender) => sender,
         Err(e) => {
-            error!("{prefix} 获取Aweme失败: {e}");
-            bar.edit(format!("{prefix} {e}"));
-            return Ok(());
+            error!("Failed to create DouyinSender: {e}");
+            if let Err(e) = callback.answer().alert("获取失败").send().await {
+                warn!("按钮应答失败: {e}");
+            }
+            return;
         }
     };
-    // let aid = detail.aweme_id.clone();
-    let msg = parse_msg(&detail);
-    // let aweme_type = detail.aweme_type;
-    // info!("aweme_type: {aweme_type}");
+    if let Err(e) = callback.answer().send().await {
+        warn!("按钮应答失败: {e}");
+    }
 
-    let down_client = get_client().redirect(Policy::limited(5)).build()?;
-    let headers = vec![("referer", "https://www.douyin.com/".to_string())];
+    sender.run_send_watermark_video().await;
+}
 
-    if detail.images.is_none()
-        && let Some(ref video) = detail.video
-    {
-        let thumb_url = video.origin_cover.url_list.last().unwrap();
-        let thumb_name = format!("{aid}_thumb.jpg");
-        let thumb = match stream_download(&down_client, thumb_url, &thumb_name, &headers).await {
-            Ok(path) => match client.upload_file(path).await {
-                Ok(uploaded) => Some(uploaded.raw),
-                Err(e) => {
-                    warn!("上传 {thumb_name} 失败: {e}");
-                    None
-                }
-            },
+struct DouyinSender {
+    client: Client,
+    peer_ref: PeerRef,
+    reply_to: Option<i32>,
+    aid: String,
+    prefix: String,
+    bar: Progress,
+    msg: String,
+    down_client: wreq::Client,
+    headers: Vec<(&'static str, String)>,
+}
+
+impl DouyinSender {
+    pub async fn create(
+        client: Client,
+        peer_ref: PeerRef,
+        reply_to: Option<i32>,
+        aid: &str,
+    ) -> anyhow::Result<Self> {
+        let prefix = format!("[douyin/{aid}]");
+        let mid = client
+            .send_message(
+                peer_ref,
+                InputMessage::new()
+                    .text(format!("{prefix} 请等待..."))
+                    .reply_to(reply_to),
+            )
+            .await?;
+        let bar = Progress::builder(mid).build();
+        let down_client = get_client().redirect(Policy::limited(5)).build()?;
+        let headers = vec![("referer", "https://www.douyin.com/".to_string())];
+
+        Ok(Self {
+            client,
+            peer_ref,
+            reply_to,
+            aid: aid.to_string(),
+            prefix,
+            bar,
+            msg: String::new(),
+            down_client,
+            headers,
+        })
+    }
+
+    async fn get_detail(&mut self) -> Option<types::AwemeDetail> {
+        let wreq_client = get_client().build().ok()?;
+        let detail = match get_aweme_detail(&wreq_client, &self.aid).await {
+            Ok(d) => d,
             Err(e) => {
-                warn!("下载 {thumb_name} 失败: {e}");
-                None
+                error!("{} 获取 Aweme 失败: {e}", self.prefix);
+                return None;
+            }
+        };
+        self.msg = parse_msg(&detail);
+
+        Some(detail)
+    }
+
+    pub async fn run(mut self) {
+        let detail = match self.get_detail().await {
+            Some(detail) => detail,
+            None => {
+                self.bar.edit(format!("{} 信息获取失败", self.prefix));
+                return;
             }
         };
 
-        let w = video.play_addr.width;
-        let h = video.play_addr.height;
-        let duration = video.duration as f64 / 1000.0;
+        if let Some(images) = detail.images {
+            self.send_images(&images).await;
 
-        let key = format!("douyin_{aid}_play");
-        let url = video.play_addr.url_list.last().unwrap();
-        if let Err(e) = send_video(
-            &client,
-            peer_ref,
-            msg_id,
-            &prefix,
-            &msg,
-            &bar,
-            &down_client,
-            thumb.clone(),
-            &headers,
-            w,
-            h,
-            duration,
-            key,
-            url,
-        )
-        .await
-        {
-            error!("发送视频失败: {e}");
+            self.bar.rebuild(self.client.clone());
+
+            if let Some(ref music) = detail.music {
+                self.send_music(music, &detail.video).await
+            }
+        } else if let Some(ref video) = detail.video {
+            self.send_play_video(video).await;
         }
 
-        bar.rebuild(client.clone());
+        if let Ok(mid) = self.bar.finish().await {
+            let _ = mid.delete().await;
+        }
+    }
 
-        if let Some(ref download_addr) = video.download_addr {
-            let key = format!("douyin_{aid}_down");
-            let url = download_addr.url_list.last().unwrap();
-            if let Err(e) = send_video(
-                &client,
-                peer_ref,
-                msg_id,
-                &prefix,
-                &msg,
-                &bar,
-                &down_client,
-                thumb.clone(),
-                &headers,
-                w,
-                h,
-                duration,
-                key,
-                url,
-            )
-            .await
+    pub async fn run_send_watermark_video(mut self) {
+        let detail = match self.get_detail().await {
+            Some(detail) => detail,
+            None => {
+                self.bar.edit(format!("{} 信息获取失败", self.prefix));
+                return;
+            }
+        };
+        let Some(ref video) = detail.video else {
+            return;
+        };
+
+        if let Some(ref download_addr) = video.download_addr
+            && let Some(url) = download_addr.url_list.last()
+        {
+            let thumb = self
+                .upload_cover(&video.origin_cover, &format!("douyin_{}", self.aid))
+                .await;
+            let key = format!("douyin_{}_down", self.aid);
+            let duration = Duration::from_millis(video.duration as u64);
+
+            if let Err(e) = self
+                .send_video(
+                    url,
+                    key,
+                    download_addr.width,
+                    download_addr.height,
+                    duration,
+                    thumb,
+                )
+                .await
             {
                 error!("发送视频失败: {e}");
             }
         }
 
-        bar.rebuild(client.clone());
+        if let Ok(mid) = self.bar.finish().await {
+            let _ = mid.delete().await;
+        }
     }
 
-    if let Some(ref images) = detail.images {
-        let count = images.len();
-        let mut medias = Vec::with_capacity(count);
-        let map_key = |index: usize, image: &types::Image| match image.video {
-            None => format!("douyin_image_{aid}_p{}", index),
-            Some(_) => format!("douyin_image_video_{aid}_p{}", index),
-        };
+    async fn send_play_video(&self, video: &types::Video) {
+        let thumb = self
+            .upload_cover(&video.origin_cover, &format!("douyin_{}", self.aid))
+            .await;
+        let duration = Duration::from_millis(video.duration as u64);
 
-        bar.set_total(count);
-        bar.set_style(ProgressStyle::Plain);
+        let key = format!("douyin_{}_play", self.aid);
+        let url = video.play_addr.url_list.last().unwrap();
+        if let Err(e) = self
+            .send_video(
+                url,
+                key,
+                video.play_addr.width,
+                video.play_addr.height,
+                duration,
+                thumb,
+            )
+            .await
+        {
+            error!("发送视频失败: {e}");
+        } else {
+            if let Err(e) = self
+                .client
+                .send_message(
+                    self.peer_ref,
+                    InputMessage::new()
+                        .text("获取完成")
+                        .reply_markup(ReplyMarkup::from_buttons_row(&[
+                            GetWatermarkVideoButton::new(&self.aid),
+                        ]))
+                        .reply_to(self.reply_to),
+                )
+                .await
+            {
+                error!("发送消息失败: {e}");
+            }
+        }
+    }
 
-        for (index, image) in images.iter().enumerate() {
-            let key = map_key(index, image);
-            let human_index = index + 1;
+    async fn send_video(
+        &self,
+        url: &str,
+        key: String,
+        w: i32,
+        h: i32,
+        duration: Duration,
+        thumb: Option<Uploaded>,
+    ) -> anyhow::Result<()> {
+        let media = if let Some(m) = db::get_media(&key).await? {
+            info!("使用缓存: {key}");
+            m
+        } else {
+            let name = format!("{key}.mp4");
 
-            let mut media = if let Some(m) = db::get_media(&key).await? {
-                info!("使用已发送过的媒体: {key}");
-                InputMedia::new().media(m)
-            } else if let Some(ref video) = image.video {
-                let thumb_url = video.cover.url_list.last().unwrap();
-                let thumb_name = format!("{key}_thumb.jpg");
-                let thumb =
-                    match stream_download(&down_client, thumb_url, &thumb_name, &headers).await {
-                        Ok(path) => match client.upload_file(path).await {
-                            Ok(uploaded) => Some(uploaded.raw),
-                            Err(e) => {
-                                warn!("上传 {thumb_name} 失败: {e}");
-                                None
-                            }
-                        },
-                        Err(e) => {
-                            warn!("下载 {thumb_name} 失败: {e}");
-                            None
-                        }
-                    };
-
-                let w = video.play_addr.width;
-                let h = video.play_addr.height;
-                let duration = video.duration as f64 / 1000.0;
-                let url = video.play_addr.url_list.last().unwrap();
-                let name = format!("{key}.mp4");
-
-                bar.set_prefix(&format!("{prefix} 下载动图中"));
-                bar.update(human_index, None);
-
-                let path = match stream_download(&down_client, url, &name, &headers).await {
-                    Ok(path) => path,
-                    Err(e) => {
-                        let tip = format!("{prefix} 动图 {human_index} 下载失败: {e}");
-                        error!("{tip}");
-                        bar.edit(&tip);
-                        return Ok(());
-                    }
-                };
-
-                let uploaded = match client.upload_file(path).await {
-                    Ok(u) => u,
-                    Err(_) => {
-                        let p = format!("{prefix} 上传动图 {human_index} 失败");
-                        error!("{p}");
-                        bar.edit(p);
-                        return Ok(());
-                    }
-                };
-
-                InputMedia::new().media(tl::types::InputMediaUploadedDocument {
-                    nosound_video: true,
-                    force_file: false,
-                    spoiler: false,
-                    file: uploaded.raw,
-                    thumb,
-                    mime_type: "video/mp4".to_string(),
-                    attributes: vec![
-                        tl::types::DocumentAttributeFilename { file_name: name }.into(),
-                        tl::types::DocumentAttributeVideo {
-                            round_message: false,
-                            supports_streaming: true,
-                            nosound: false,
-                            duration,
-                            w,
-                            h,
-                            preload_prefix_size: None,
-                            video_start_ts: None,
-                            video_codec: None,
-                        }
-                        .into(),
-                    ],
-                    stickers: None,
-                    ttl_seconds: None,
-                    video_cover: None,
-                    video_timestamp: None,
-                })
-            } else {
-                let name = format!("{key}.jpeg");
-                let url = image.url_list.last().unwrap();
-                bar.set_prefix(&format!("{prefix} 下载图片中"));
-                bar.update(human_index, None);
-
-                let path = match stream_download(&down_client, &url, &name, &headers).await {
-                    Ok(path) => path,
-                    Err(e) => {
-                        let tip = format!("{prefix} 图片 {human_index} 下载失败: {e}");
-                        error!("{tip}");
-                        bar.edit(tip);
-                        return Ok(());
-                    }
-                };
-
-                let Ok(uploaded) = client.upload_file(path).await else {
-                    let tip = format!("{prefix} 图片 {human_index} 上传失败");
+            let p = format!("{} 下载视频中...", self.prefix);
+            info!("{p}");
+            self.bar.set_style(ProgressStyle::Size);
+            self.bar.set_prefix(&p);
+            let path = match stream_download_with_callback(
+                &self.down_client,
+                url,
+                &name,
+                &self.headers,
+                |downloaded, total| {
+                    self.bar.update(downloaded, total);
+                },
+            )
+            .await
+            {
+                Ok(path) => path,
+                Err(e) => {
+                    let tip = format!("{} 视频下载失败: {e}", self.prefix);
                     error!("{tip}");
-                    bar.edit(tip);
+                    self.bar.edit(tip);
                     return Ok(());
-                };
-
-                InputMedia::new().mime_type("image/jpeg").photo(uploaded)
+                }
             };
 
-            if index == 0 {
-                media = media.html(&msg).reply_to(Some(msg_id));
-            }
-            medias.push(media)
-        }
-
-        match client.send_album(peer_ref, medias).await {
-            Ok(messages) => {
-                for (index, message) in messages.into_iter().enumerate() {
-                    let key = map_key(index, images.get(index).unwrap());
-                    if let Some(m) = message {
-                        match db::insert_from_message(&m, Some(&key)).await {
-                            Ok(_) => {
-                                info!("添加缓存媒体: {key}");
-                            }
-                            Err(e) => {
-                                error!("添加缓存媒体 {key} 失败: {e}");
-                            }
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                let tip = format!("{prefix} 媒体发送失败");
-                error!("{tip}: {e:?}");
-                bar.edit(tip);
+            let p = format!("{} 上传中...", self.prefix);
+            info!("{p}");
+            self.bar.set_style(ProgressStyle::Size);
+            self.bar.set_prefix(&p);
+            let Ok(uploaded) = upload_file_with_progress(&self.client, path, |uploaded, total| {
+                self.bar.update(uploaded, Some(total));
+            })
+            .await
+            else {
+                self.bar.edit(&format!("{} 上传失败", self.prefix));
                 return Ok(());
-            }
-        }
+            };
 
-        bar.rebuild(client.clone());
-    }
-
-    if detail.images.is_some()
-        && let Some(music) = detail.music
-    {
-        let key = format!("douyin_music_{aid}");
-        let thumb_url = music.cover_thumb.url_list.last().unwrap();
-        let thumb_name = format!("{key}_thumb.jpg");
-        let thumb = match stream_download(&down_client, thumb_url, &thumb_name, &headers).await {
-            Ok(path) => match client.upload_file(path).await {
-                Ok(uploaded) => Some(uploaded.raw),
-                Err(e) => {
-                    warn!("上传 {thumb_name} 失败: {e}");
-                    None
-                }
-            },
-            Err(e) => {
-                warn!("下载 {thumb_name} 失败: {e}");
-                None
-            }
+            InputVideo::new(uploaded)
+                .nosound_video(true)
+                .spoiler(false)
+                .thumb(thumb)
+                .mime_type("video/mp4")
+                .duration(duration)
+                .size(w, h)
+                .into()
         };
 
-        let url = match music.play_url.url_list.last() {
-            Some(url) => url,
-            None => match detail.video {
-                Some(ref video) if let Some(url) = video.play_addr.url_list.last() => url,
-                _ => {
-                    let tip = format!("{prefix} {}", music.offline_desc);
-                    error!("{tip}");
-                    bar.edit(tip);
-                    return Ok(());
-                }
-            },
-        };
-        let name = format!("{key}.mp3");
-
-        bar.set_prefix(&format!("{prefix} 下载音乐中..."));
-        let path = match stream_download(&down_client, url, &name, &headers).await {
-            Ok(path) => path,
-            Err(e) => {
-                let tip = format!("{prefix} 音乐下载失败: {e}");
-                error!("{tip}");
-                bar.edit(tip);
-                return Ok(());
-            }
-        };
-
-        let p = format!("{prefix} 上传音乐中...");
-        info!("{p}");
-        let uploaded = match client.upload_file(path).await {
-            Ok(u) => u,
-            Err(_) => {
-                let tip = format!("{prefix} 上传音乐失败");
-                error!("{tip}");
-                bar.edit(&tip);
-                return Ok(());
-            }
-        };
-
-        let media = tl::types::InputMediaUploadedDocument {
-            nosound_video: false,
-            force_file: false,
-            spoiler: false,
-            file: uploaded.raw,
-            thumb,
-            mime_type: "audio/mp3".to_string(),
-            attributes: vec![
-                tl::types::DocumentAttributeFilename { file_name: name }.into(),
-                tl::types::DocumentAttributeAudio {
-                    voice: false,
-                    duration: music.duration,
-                    title: Some(music.title),
-                    performer: Some(music.author),
-                    waveform: None,
-                }
-                .into(),
-            ],
-            stickers: None,
-            ttl_seconds: None,
-            video_cover: None,
-            video_timestamp: None,
-        };
-
-        match client
+        match self
+            .client
             .send_message(
-                peer_ref,
+                self.peer_ref,
                 InputMessage::new()
-                    .html(msg)
+                    .html(&self.msg)
                     .media(media)
-                    .reply_to(Some(msg_id)),
+                    .reply_to(self.reply_to),
             )
             .await
         {
             Ok(message) => match db::insert_from_message(&message, Some(&key)).await {
                 Ok(_) => {
-                    info!("添加缓存音频: {key}");
+                    info!("添加缓存视频: {key}");
                 }
                 Err(e) => {
-                    error!("添加缓存音频 {key} 失败: {e}");
+                    error!("添加缓存视频 {key} 失败: {e}");
                 }
             },
             Err(e) => {
                 error!("消息发送失败: {e}");
             }
         }
+
+        Ok(())
     }
 
-    bar.delete();
-    let _ = progress_task.await;
+    async fn send_images(&self, images: &[types::Image]) {
+        let count = images.len();
+        let mut medias = Vec::with_capacity(count);
+        let map_key = |index: usize, image: &types::Image| match image.video {
+            None => format!("douyin_image_{}_p{}", self.aid, index),
+            Some(_) => format!("douyin_image_video_{}_p{}", self.aid, index),
+        };
 
-    Ok(())
-}
+        self.bar.set_total(count);
+        self.bar.set_style(ProgressStyle::Plain);
 
-async fn send_video(
-    client: &Client,
-    peer_ref: PeerRef,
-    msg_id: i32,
-    prefix: &str,
-    msg: &str,
-    bar: &ProgressHandle,
-    wreq_client: &wreq::Client,
-    thumb: Option<tl::enums::InputFile>,
-    headers: &[(&str, String)],
-    w: i32,
-    h: i32,
-    duration: f64,
-    key: String,
-    url: &str,
-) -> anyhow::Result<()> {
-    let media = if let Some(m) = db::get_media(&key).await? {
-        m
-    } else {
-        let name = format!("{key}.mp4");
+        for (index, image) in images.iter().enumerate() {
+            let key = map_key(index, image);
+            let human_index = index + 1;
 
-        let p = format!("{prefix} 下载视频中...");
-        info!("{p}");
-        bar.set_style(ProgressStyle::Size);
-        bar.set_prefix(&p);
-        let path = match stream_download_with_callback(
-            &wreq_client,
-            url,
-            &name,
-            &headers,
-            |downloaded, total| {
-                bar.update(downloaded, total);
+            let mut media = if let Some(m) = db::get_media(&key).await.ok().flatten() {
+                info!("使用已发送过的媒体: {key}");
+                InputMedia::new().media(m)
+            } else if let Some(ref video) = image.video {
+                let thumb = self.upload_cover(&video.cover, &key).await;
+
+                let w = video.play_addr.width;
+                let h = video.play_addr.height;
+                let duration = Duration::from_millis(video.duration as u64);
+                let url = video.play_addr.url_list.last().unwrap();
+                let name = format!("{key}.mp4");
+
+                self.bar.set_prefix(&format!("{} 下载动图中", self.prefix));
+                self.bar.update(human_index, None);
+
+                let path = match stream_download(&self.down_client, url, &name, &self.headers).await
+                {
+                    Ok(path) => path,
+                    Err(e) => {
+                        let tip = format!("{} 动图 {human_index} 下载失败: {e}", self.prefix);
+                        error!("{tip}");
+                        self.bar.edit(&tip);
+                        return;
+                    }
+                };
+
+                let uploaded = match self.client.upload_file(path).await {
+                    Ok(u) => u,
+                    Err(_) => {
+                        let p = format!("{} 上传动图 {human_index} 失败", self.prefix);
+                        error!("{p}");
+                        self.bar.edit(p);
+                        return;
+                    }
+                };
+
+                InputMedia::new().media(
+                    InputVideo::new(uploaded)
+                        .thumb(thumb)
+                        .mime_type("video/mp4")
+                        .duration(duration)
+                        .size(w, h),
+                )
+            } else {
+                let name = format!("{key}.jpeg");
+                let url = image.url_list.last().unwrap();
+                self.bar.set_prefix(&format!("{} 下载图片中", self.prefix));
+                self.bar.update(human_index, None);
+
+                let path =
+                    match stream_download(&self.down_client, &url, &name, &self.headers).await {
+                        Ok(path) => path,
+                        Err(e) => {
+                            let tip = format!("{} 图片 {human_index} 下载失败: {e}", self.prefix);
+                            error!("{tip}");
+                            self.bar.edit(tip);
+                            return;
+                        }
+                    };
+
+                let Ok(uploaded) = self.client.upload_file(path).await else {
+                    let tip = format!("{} 图片 {human_index} 上传失败", self.prefix);
+                    error!("{tip}");
+                    self.bar.edit(tip);
+                    return;
+                };
+
+                InputMedia::new().mime_type("image/jpeg").photo(uploaded)
+            };
+
+            if index == 0 {
+                media = media.html(&self.msg).reply_to(self.reply_to);
+            }
+            medias.push(media)
+        }
+
+        let messages = match self.client.send_album(self.peer_ref, medias).await {
+            Ok(messages) => messages,
+            Err(e) => {
+                let tip = format!("{} 媒体发送失败", self.prefix);
+                error!("{tip}: {e}");
+                self.bar.edit(tip);
+                return;
+            }
+        };
+
+        for (index, message) in messages.into_iter().enumerate() {
+            let key = map_key(index, images.get(index).unwrap());
+            if let Some(m) = message {
+                match db::insert_from_message(&m, Some(&key)).await {
+                    Ok(_) => {
+                        info!("添加缓存媒体: {key}");
+                    }
+                    Err(e) => {
+                        error!("添加缓存媒体 {key} 失败: {e}");
+                    }
+                }
+            }
+        }
+    }
+
+    async fn upload_cover(&self, cover: &types::Addr, key: &str) -> Option<Uploaded> {
+        let Some(cover_url) = cover.url_list.last() else {
+            return None;
+        };
+
+        let file_name = format!("{key}_cover.jpg");
+        match stream_download(&self.down_client, cover_url, &file_name, &self.headers).await {
+            Ok(path) => match self.client.upload_file(path).await {
+                Ok(uploaded) => Some(uploaded),
+                Err(e) => {
+                    warn!("上传 cover {file_name} 失败: {e}");
+                    None
+                }
             },
-        )
-        .await
-        {
+            Err(e) => {
+                warn!("下载 cover {file_name} 失败: {e}");
+                None
+            }
+        }
+    }
+
+    async fn send_music(&self, music: &types::Music, video: &Option<types::Video>) {
+        let key = format!("douyin_music_{}", self.aid);
+        let thumb = self.upload_cover(&music.cover_thumb, &key).await;
+
+        let url = match music.play_url.url_list.last() {
+            Some(url) => url,
+            None => match video {
+                Some(video) if let Some(url) = video.play_addr.url_list.last() => url,
+                _ => {
+                    let tip = format!("{} {}", self.prefix, music.offline_desc);
+                    error!("{tip}");
+                    self.bar.edit(tip);
+                    return;
+                }
+            },
+        };
+        let name = format!("{key}.mp3");
+
+        self.bar
+            .set_prefix(&format!("{} 下载音乐中...", self.prefix));
+        let path = match stream_download(&self.down_client, url, &name, &self.headers).await {
             Ok(path) => path,
             Err(e) => {
-                let tip = format!("{prefix} 视频下载失败: {e}");
+                let tip = format!("{} 音乐下载失败: {e}", self.prefix);
                 error!("{tip}");
-                bar.edit(tip);
-                return Ok(());
+                self.bar.edit(tip);
+                return;
             }
         };
 
-        let p = format!("{prefix} 上传中...");
+        let p = format!("{} 上传音乐中...", self.prefix);
         info!("{p}");
-        bar.set_style(ProgressStyle::Size);
-        bar.set_prefix(&p);
-        let Ok(uploaded) = upload_file_with_progress(&client, path, |uploaded, total| {
-            bar.update(uploaded, Some(total));
-        })
-        .await
-        else {
-            bar.edit(&format!("{prefix} 上传失败"));
-            return Ok(());
+        let uploaded = match self.client.upload_file(path).await {
+            Ok(u) => u,
+            Err(_) => {
+                let tip = format!("{} 上传音乐失败", self.prefix);
+                error!("{tip}");
+                self.bar.edit(&tip);
+                return;
+            }
         };
 
-        tl::types::InputMediaUploadedDocument {
-            nosound_video: true,
-            force_file: false,
-            spoiler: false,
-            file: uploaded.raw,
-            thumb,
-            mime_type: "video/mp4".to_string(),
-            attributes: vec![
-                tl::types::DocumentAttributeFilename { file_name: name }.into(),
-                tl::types::DocumentAttributeVideo {
-                    round_message: false,
-                    supports_streaming: true,
-                    nosound: false,
-                    duration,
-                    w,
-                    h,
-                    preload_prefix_size: None,
-                    video_start_ts: None,
-                    video_codec: None,
-                }
-                .into(),
-            ],
-            stickers: None,
-            ttl_seconds: None,
-            video_cover: None,
-            video_timestamp: None,
-        }
-        .into()
-    };
+        let media = InputAudio::new(uploaded)
+            .thumb(thumb)
+            .mime_type("audio/mp3")
+            .duration(Duration::from_millis(music.duration as u64))
+            .title(Some(music.title.clone()))
+            .performer(Some(music.author.clone()));
 
-    match client
-        .send_message(
-            peer_ref,
-            InputMessage::new()
-                .html(msg)
-                .media(media)
-                .reply_to(Some(msg_id)),
-        )
-        .await
-    {
-        Ok(message) => match db::insert_from_message(&message, Some(&key)).await {
+        let message = match self
+            .client
+            .send_message(
+                self.peer_ref,
+                InputMessage::new()
+                    .html(&self.msg)
+                    .media(media)
+                    .reply_to(self.reply_to),
+            )
+            .await
+        {
+            Ok(message) => message,
+            Err(e) => {
+                error!("消息发送失败: {e}");
+                return;
+            }
+        };
+
+        match db::insert_from_message(&message, Some(&key)).await {
             Ok(_) => {
-                info!("添加缓存视频: {key}");
+                info!("添加缓存音频: {key}");
             }
             Err(e) => {
-                error!("添加缓存视频 {key} 失败: {e}");
+                error!("添加缓存音频 {key} 失败: {e}");
             }
-        },
-        Err(e) => {
-            error!("消息发送失败: {e}");
         }
     }
-
-    Ok(())
 }
