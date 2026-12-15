@@ -84,22 +84,37 @@ async fn handle_switch_spoiler(
             }
         }
 
-        match &callback.raw {
-            tl::enums::Update::BotCallbackQuery(update) => {
-                let reply_markup = ReplyMarkup::from_buttons_row(&[SwitchSpoilerButton::new(
-                    true,
-                    new_spoiler,
-                    &message_ids,
-                )]);
-                let _ = client
-                    .edit_message(
-                        peer_ref,
-                        update.msg_id,
-                        InputMessage::new().reply_markup(reply_markup),
-                    )
-                    .await;
-            }
-            _ => {}
+        if let tl::enums::Update::BotCallbackQuery(update) = &callback.raw
+            && let Ok(messages) = client.get_messages_by_id(peer_ref, &[update.msg_id]).await
+            && let Some(message) = messages.first().unwrap()
+            && let Some(reply_markup) = message.reply_markup()
+            && let tl::enums::ReplyMarkup::ReplyInlineMarkup(inline) = reply_markup
+        {
+            let rows: Vec<Vec<Button>> = inline
+                .rows
+                .into_iter()
+                .map(|row| {
+                    let tl::enums::KeyboardInlineButtonRow::Row(row) = row;
+                    row.buttons
+                        .into_iter()
+                        .map(|button| {
+                            if let tl::enums::KeyboardInlineButton::Button(btn) = &button
+                                && let tl::enums::InlineButtonType::Callback(callback) = &btn.r#type
+                                && callback.data.starts_with(&SwitchSpoilerButton::ID)
+                            {
+                                SwitchSpoilerButton::new(true, new_spoiler, &message_ids)
+                            } else {
+                                Button { raw: button }
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+
+            let reply_markup = ReplyMarkup::from_buttons(&rows);
+            let _ = message
+                .edit(InputMessage::new().reply_markup(reply_markup))
+                .await;
         }
         let _ = callback.answer().send().await;
     } else {
