@@ -2,12 +2,12 @@ use serde::Deserialize;
 
 #[derive(Debug)]
 pub struct Tweet {
-    id: String,
+    pub id: String,
     // views: i32,
-    created_at: String,
-    full_text: String,
-    display_text_range: (usize, usize),
-    entities: Entities,
+    pub created_at: String,
+    pub full_text: String,
+    pub display_text_range: (usize, usize),
+    pub entities: Entities,
     // pub lang: String,
     // pub possibly_sensitive: bool,
     // pub bookmark_count: i32,
@@ -15,46 +15,28 @@ pub struct Tweet {
     // pub quote_count: i32,
     // pub reply_count: i32,
     // pub retweet_count: i32,
-    author: User,
+    pub author: User,
+    pub retweeted_status: Option<Box<Tweet>>,
 }
 
 impl Tweet {
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-
-    /*pub fn views(&self) -> i32 {
-        self.views
-    }*/
-
-    pub fn created_at(&self) -> &str {
-        &self.created_at
-    }
-
-    pub fn full_text(&self) -> &str {
-        &self.full_text
-    }
-
     pub fn display_text(&self) -> String {
-        let full_text = self.full_text();
         let (start, end) = self.display_text_range;
-        full_text.chars().skip(start).take(end - start).collect()
-    }
-
-    pub fn entities(&self) -> &Entities {
-        &self.entities
-    }
-
-    pub fn author(&self) -> &User {
-        &self.author
+        self.full_text
+            .chars()
+            .skip(start)
+            .take(end - start)
+            .collect()
     }
 }
 
 #[derive(Debug)]
 pub struct User {
     // avatar_url: String,
-    name: String,
-    screen_name: String,
+    /// 昵称
+    pub name: String,
+    /// 用户名
+    pub screen_name: String,
     // description: String,
     // entities: UserLegacyEntities,
     // followers_count: i32,
@@ -65,20 +47,6 @@ pub struct User {
     // media_count: i32,
     // favourites_count: i32,
     // listed_count: i32,
-}
-
-impl User {
-    /*pub fn avatar_url(&self) -> &str {
-        &self.avatar_url
-    }*/
-
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    pub fn username(&self) -> &str {
-        &self.screen_name
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -100,6 +68,11 @@ pub enum GetTweetError {
 
     #[error("JSON 解析失败, 可能是老马又修改了接口: {0}")]
     ParseFailed(String),
+}
+
+#[derive(Deserialize)]
+pub(super) struct TweetResult {
+    pub(super) result: TweetRaw,
 }
 
 #[derive(Deserialize)]
@@ -134,22 +107,23 @@ pub(super) struct Legacy {
     // quote_count: i32,
     // reply_count: i32,
     // retweet_count: i32,
+    retweeted_status_result: Option<Box<TweetResult>>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct Entities {
     pub urls: Option<Vec<UrlEntity>>,
     pub media: Option<Vec<MediaEntity>>,
-    // pub user_mentions: Option<Vec<UserMentionEntity>>,
+    pub user_mentions: Option<Vec<UserMentionEntity>>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct UrlEntity {
-    // 文本范围
-    // pub indices: (usize, usize),
+    /// 文本范围
+    pub indices: (usize, usize),
     // t.co 短链
-    pub url: String,
-    // 实际链接
+    // pub url: String,
+    /// 实际链接
     pub expanded_url: String,
     // 显示链接
     // pub display_url: String,
@@ -157,8 +131,8 @@ pub struct UrlEntity {
 
 #[derive(Debug, Deserialize)]
 pub struct MediaEntity {
-    // 文本范围
-    // pub indices: (usize, usize),
+    /// 文本范围
+    pub indices: (usize, usize),
     // t.co 短链
     // pub url: String,
     // 实际链接
@@ -192,15 +166,17 @@ pub struct VideoVariant {
     pub bitrate: Option<i32>,
 }
 
-/*
 #[derive(Debug, Deserialize)]
 pub struct UserMentionEntity {
-    // 文本范围
+    /// 文本范围
     pub indices: (usize, usize),
+    // 用户 id
+    // pub id_str: String,
+    /// 昵称
     pub name: String,
+    /// 用户名
     pub screen_name: String,
 }
-*/
 
 #[derive(Deserialize)]
 pub(super) struct Core {
@@ -271,6 +247,7 @@ impl From<TweetRaw> for Tweet {
             full_text,
             display_text_range,
             entities,
+            retweeted_status_result,
         } = x.legacy.unwrap();
         let user = x.core.unwrap().user_results.result;
         Self {
@@ -280,6 +257,8 @@ impl From<TweetRaw> for Tweet {
             display_text_range,
             entities,
             author: user.into(),
+            retweeted_status: retweeted_status_result
+                .map(|retweet| Box::new(retweet.result.into())),
         }
     }
 }

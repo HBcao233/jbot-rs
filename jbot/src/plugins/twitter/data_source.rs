@@ -1,10 +1,11 @@
+use std::borrow::Cow;
 use std::path::Path;
 
 use jiff::Timestamp;
 use regex::regex;
 use serde_json::{Value, json};
 use tokio::fs;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use wreq::StatusCode;
 use wreq::header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderName, HeaderValue};
 
@@ -51,7 +52,7 @@ fn twitter_headers() -> HeaderMap {
     headers
 }
 
-pub async fn get_tweet(client: &wreq::Client, tid: &str) -> Result<Tweet, GetTweetError> {
+pub async fn get_tweet(client: &wreq::Client, tid: u64) -> Result<Tweet, GetTweetError> {
     let cache_dir = Path::new("cache/tweets");
     if let Err(e) = fs::create_dir_all(cache_dir).await {
         error!("缓存文件夹创建失败: {e:?}");
@@ -172,49 +173,141 @@ pub async fn get_tweet(client: &wreq::Client, tid: &str) -> Result<Tweet, GetTwe
     Ok(raw.into())
 }
 
-pub fn parse_msg(tweet: &Tweet) -> String {
-    let author = tweet.author();
-    let name = &replace_unsupported_characters(author.name());
-    let username = author.username();
-    let tid = &tweet.id();
+pub fn parse_msg(tweet: &Tweet, brief: bool) -> String {
+    let author = &tweet.author;
+    let name = &replace_unsupported_characters(&author.name);
+    let username = &author.screen_name;
+    let tid = &tweet.id;
 
-    let mut full_text = replace_unsupported_characters(&tweet.display_text());
-    if let Some(entities) = &tweet.entities().urls {
-        for entity in entities {
-            full_text = full_text.replace(&entity.url, &entity.expanded_url);
+    let msg = format!(
+        "<a href=\"https://x.com/{username}/status/{tid}\">{name} - X/Twitter{}</a>",
+        if tweet.retweeted_status.is_some() {
+            " 💬 推转"
+        } else {
+            ""
+        }
+    );
+    if brief {
+        return msg;
+    }
+
+    let target = if let Some(retweet) = &tweet.retweeted_status {
+        &*retweet
+    } else {
+        tweet
+    };
+
+    let mut ranges = Vec::new();
+    if let Some(entities) = &target.entities.urls {
+        for entity in entities.iter() {
+            let (start, end) = entity.indices;
+            ranges.push(Range::new(start, end, &entity.expanded_url));
         }
     }
+    if let Some(entities) = &target.entities.media {
+        for entity in entities.iter() {
+            let (start, end) = entity.indices;
+            ranges.push(Range::new(start, end, ""));
+        }
+    }
+    if let Some(entities) = &target.entities.user_mentions {
+        for entity in entities.iter() {
+            let (start, end) = entity.indices;
+            let rep = format!(
+                "<a href=\"https://x.com/{}\">@{} ({})</a>",
+                entity.screen_name, entity.screen_name, entity.name
+            );
+            ranges.push(Range::new(start, end, rep));
+        }
+    }
+    let text = replace_ranges(&target.display_text(), &ranges);
+    let mut text = replace_unsupported_characters(&text);
 
     // @mention
-    full_text = regex!(r"([^@]*[^/@]+)@([0-9a-zA-Z_]*)")
-        .replace_all(&full_text, r#"${1}<a href="https://x.com/$2">@$2</a>"#)
-        .to_string();
+    // text = regex!(r"([^@]*[^/@]+)@([0-9a-zA-Z_]*)")
+    //    .replace_all(&text, r#"${1}<a href="https://x.com/$2">@$2</a>"#)
+    //    .to_string();
 
-    if regex!(r"暗号|暗语").is_match(&full_text)
-        && regex!(r"t\.me|通道|直通|领取|联系|渠道|进群|飞机").is_match(&full_text)
+    if regex!(r"暗号|暗语").is_match(&text)
+        && regex!(r"t\.me|通道|直通|领取|联系|渠道|进群|飞机").is_match(&text)
     {
-        full_text = format!("\u{26a0}推文内容疑似推广诈骗，请注意甄别\n\n{full_text}");
+        text = format!("\u{26a0}推文内容疑似推广诈骗，请注意甄别\n\n{text}");
     }
 
-    let created_at = Timestamp::strptime("%a %b %d %H:%M:%S %z %Y", tweet.created_at());
-    match created_at {
-        Ok(c) => {
-            full_text.push('\n');
-            full_text.push_str(&c.strftime("%Y-%m-%d %H:%M:%S").to_string());
+    if let Some(retweet) = &tweet.retweeted_status {
+        text = format!(
+            "🔁 <a href=\"https://x.com/{}\">{}</a>:\n{}",
+            &retweet.author.screen_name, &retweet.author.name, text
+        );
+    }
+
+    match Timestamp::strptime("%a %b %d %H:%M:%S %z %Y", &tweet.created_at) {
+        Ok(created_at) => {
+            text.push('\n');
+            text.push_str(&created_at.strftime("%Y-%m-%d %H:%M:%S").to_string());
         }
         Err(e) => {
-            error!("created_at {} 解析失败: {e}", tweet.created_at());
+            error!("created_at {} 解析失败: {e}", &tweet.created_at);
         }
     }
 
-    let msg = format!("<a href=\"https://x.com/{username}/status/{tid}\">{name} - X/Twitter</a>");
-    if full_text.is_empty() {
+    if text.is_empty() {
         msg
     } else {
-        format!("{msg}:\n<blockquote expandable>{full_text}</blockquote>")
+        format!("{msg}:\n<blockquote expandable>{text}</blockquote>")
     }
 }
 
 fn replace_unsupported_characters(s: &str) -> String {
     s.replace('\u{17b5}', "\\u17b5")
+}
+
+fn replace_ranges<'a>(s: &str, ranges: &[Range<'a>]) -> String {
+    let mut char_to_byte: Vec<usize> = s.char_indices().map(|(i, _)| i).collect();
+    char_to_byte.push(s.len());
+
+    let mut byte_ranges: Vec<(usize, usize, &Cow<'a, str>)> = ranges
+        .iter()
+        .filter_map(|range| {
+            let byte_start = char_to_byte.get(range.char_start)?;
+            let byte_end = char_to_byte.get(range.char_end)?;
+            if byte_start > byte_end {
+                warn!(
+                    "skip invalid range: {}..{}",
+                    range.char_start, range.char_end
+                );
+            }
+            Some((*byte_start, *byte_end, &range.replace_with))
+        })
+        .collect();
+
+    // 确保升序
+    byte_ranges.sort_by_key(|&(b, _, _)| b);
+
+    let mut out = String::with_capacity(s.len());
+    let mut cursor = 0;
+    for (byte_start, byte_end, replace_with) in byte_ranges {
+        assert!(byte_start >= cursor, "ranges must not overlap");
+        out.push_str(&s[cursor..byte_start]);
+        out.push_str(&replace_with);
+        cursor = byte_end;
+    }
+    out.push_str(&s[cursor..]);
+    out
+}
+
+struct Range<'a> {
+    char_start: usize,
+    char_end: usize,
+    replace_with: Cow<'a, str>,
+}
+
+impl<'a> Range<'a> {
+    pub fn new(char_start: usize, char_end: usize, replace_with: impl Into<Cow<'a, str>>) -> Self {
+        Self {
+            char_start,
+            char_end,
+            replace_with: replace_with.into(),
+        }
+    }
 }

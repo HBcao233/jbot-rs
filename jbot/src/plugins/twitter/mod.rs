@@ -1,14 +1,17 @@
+mod buttons;
 mod data_source;
 mod tweet;
 
 use std::borrow::Cow;
 use std::env;
 use std::fmt::Write;
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use anyhow::Context;
 use grammers_client::Client;
-use grammers_client::media::InputMedia;
+use grammers_client::media::{InputMedia, InputVideo, Uploaded};
 use grammers_client::message::{Button, InputMessage, Message, ReplyMarkup};
 use grammers_client::update::{CallbackQuery, Update};
 use grammers_session::storages::SqliteSession;
@@ -17,13 +20,17 @@ use grammers_tl_types as tl;
 use jbot_core::curl::{get_client, stream_download};
 use jbot_core::database as db;
 use jbot_core::ffmpeg;
-use jbot_core::id;
 use jbot_core::progress::{Progress, ProgressStyle};
 use regex::regex;
 use tracing::{error, info, trace, warn};
 
+use self::buttons::{GetOriginalButton, SwitchBriefButton};
 use self::data_source::{get_tweet, parse_msg};
+use self::tweet as types;
+#[cfg(feature = "spoiler")]
+use crate::plugins::spoiler::SwitchSpoilerButton;
 
+const TWITTER_MAX_MEDIAS_COUNT: usize = 20;
 const HELP: &'static str = r#"推特解析，支持批量解析多条链接。
 用法: /tid <url/tid> [url2 url3...]"#;
 
@@ -42,7 +49,7 @@ fn setup() -> anyhow::Result<()> {
 }
 
 #[jbot_core::on_new_message]
-async fn handler(client: Client, message: Arc<Message>) {
+async fn new_message_handler(client: Client, message: Arc<Message>) {
     if message.outgoing() {
         return;
     }
@@ -68,9 +75,27 @@ async fn handler(client: Client, message: Arc<Message>) {
             .map(|c| c.extract())
     {
         matched = true;
-        if let Err(e) = send_twitter(client.clone(), peer_ref, msg_id, tid.to_string()).await {
-            error!("发送twitter失败: {e:?}");
-        }
+
+        let tid: u64 = tid.parse().unwrap();
+        let sender = match TwitterSender::create(
+            client.clone(),
+            peer_ref,
+            Some(msg_id),
+            tid,
+            Options {
+                original: false,
+                brief: false,
+            },
+        )
+        .await
+        {
+            Ok(sender) => sender,
+            Err(e) => {
+                error!("创建 TwitterSender 失败: {e}");
+                return;
+            }
+        };
+        sender.run().await;
     }
 
     if !matched && text.starts_with("/tid") {
@@ -79,9 +104,27 @@ async fn handler(client: Client, message: Arc<Message>) {
             .map(|c| c.extract())
         {
             matched = true;
-            if let Err(e) = send_twitter(client.clone(), peer_ref, msg_id, tid.to_string()).await {
-                error!("发送twitter失败: {e:?}");
-            }
+
+            let tid: u64 = tid.parse().unwrap();
+            let sender = match TwitterSender::create(
+                client.clone(),
+                peer_ref,
+                Some(msg_id),
+                tid,
+                Options {
+                    original: false,
+                    brief: false,
+                },
+            )
+            .await
+            {
+                Ok(sender) => sender,
+                Err(e) => {
+                    error!("创建 TwitterSender 失败: {e}");
+                    return;
+                }
+            };
+            sender.run().await;
         }
     }
 
@@ -104,214 +147,270 @@ async fn callback_handler(client: Client, update: Update, _session: Arc<SqliteSe
         Update::CallbackQuery(callback) => {
             let data = callback.data();
             if let Some(tid) = GetOriginalButton::from_data(data) {
-                return send_original(client, callback, tid).await;
+                return handle_original(client, callback, tid).await;
+            }
+            if let Some((tid, brief, msg_id)) = SwitchBriefButton::from_data(data) {
+                return handle_switch_brief(client, callback, tid, brief, msg_id).await;
             }
         }
         _ => {}
     }
 }
 
-async fn send_twitter(
+async fn handle_original(client: Client, callback: CallbackQuery, tid: u64) {
+    info!("[send_original] tid: {}", &tid);
+
+    let peer_id = callback.peer_id();
+    let peer_ref = callback
+        .peer_ref()
+        .await
+        .ok()
+        .and_then(|x| x)
+        .unwrap_or_else(|| peer_id.to_ambient_ref());
+    let _ = callback.answer().send().await;
+    let msg_id = match &callback.raw {
+        tl::enums::Update::BotCallbackQuery(update) => Some(update.msg_id),
+        _ => None,
+    };
+
+    let sender = match TwitterSender::create(
+        client.clone(),
+        peer_ref,
+        msg_id,
+        tid,
+        Options {
+            original: true,
+            brief: false,
+        },
+    )
+    .await
+    {
+        Ok(sender) => sender,
+        Err(e) => {
+            error!("创建 TwitterSender 失败: {e}");
+            return;
+        }
+    };
+    sender.run().await;
+}
+
+async fn handle_switch_brief(
     client: Client,
-    peer_ref: PeerRef,
+    callback: CallbackQuery,
+    tid: u64,
+    brief: bool,
     msg_id: i32,
-    tid: String,
-) -> anyhow::Result<()> {
-    info!("tid: {tid}");
+) {
+    let peer_id = callback.peer_id();
+    let peer_ref = callback
+        .peer_ref()
+        .await
+        .ok()
+        .and_then(|x| x)
+        .unwrap_or_else(|| peer_id.to_ambient_ref());
 
-    let mid = client
-        .send_message(
-            peer_ref,
-            InputMessage::new()
-                .text(format!("[{tid}] 请等待..."))
-                .reply_to(Some(msg_id)),
-        )
-        .await?;
-    let Progress {
-        handle: bar,
-        runner,
-    } = Progress::new(mid)
-        .style(ProgressStyle::Plain)
-        .prefix(&format!("[{tid}] 媒体下载中"));
-    let progress_task = tokio::spawn(runner.run());
+    let prefix = format!("[{tid}]");
+    let Ok(wreq_client) = get_client().build() else {
+        error!("wreq::Client 初始化失败");
+        return;
+    };
 
-    let wreq_client = get_client().build()?;
-    let tweet = match get_tweet(&wreq_client, &tid).await {
+    let tweet = match get_tweet(&wreq_client, tid).await {
         Ok(tweet) => tweet,
         Err(e) => {
-            bar.edit(format!("[{tid}] {e}"));
-            return Ok(());
+            error!("{} 获取tweet失败: {e}", prefix);
+            let _ = callback
+                .answer()
+                .edit(&format!("{} 获取推特信息失败", prefix))
+                .await;
+            return;
         }
     };
 
-    const BATCH_SIZE: usize = 10;
-    let msg = parse_msg(&tweet);
-    let mut medias = Vec::with_capacity(4);
+    let msg = parse_msg(&tweet, brief);
+    if let Err(e) = client
+        .edit_message(peer_ref, msg_id, InputMessage::new().html(&msg))
+        .await
+    {
+        error!("编辑消息失败: {e}");
+    }
 
-    if let Some(entities) = &tweet.entities().media {
-        let headers = Vec::new();
+    #[cfg(feature = "spoiler")]
+    if let tl::enums::Update::BotCallbackQuery(update) = &callback.raw
+        && let Ok(messages) = client.get_messages_by_id(peer_ref, &[update.msg_id]).await
+        && let Some(message) = messages.first().unwrap()
+        && let Some(reply_markup) = message.reply_markup()
+        && let tl::enums::ReplyMarkup::ReplyInlineMarkup(inline) = reply_markup
+    {
+        let rows: Vec<Vec<Button>> = inline
+            .rows
+            .into_iter()
+            .map(|row| {
+                let tl::enums::KeyboardInlineButtonRow::Row(row) = row;
+                row.buttons
+                    .into_iter()
+                    .map(|button| {
+                        if let tl::enums::KeyboardInlineButton::Button(btn) = &button
+                            && let tl::enums::InlineButtonType::Callback(callback) = &btn.r#type
+                            && callback.data.starts_with(&SwitchBriefButton::ID)
+                        {
+                            SwitchBriefButton::new(tid, !brief, msg_id)
+                        } else {
+                            Button { raw: button }
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let reply_markup = ReplyMarkup::from_buttons(&rows);
+
+        let _ = callback
+            .answer()
+            .edit(InputMessage::new().reply_markup(reply_markup))
+            .await;
+    }
+}
+
+fn complete_buttons(tid: u64, spoiler: bool, brief: bool, message_ids: &[i32]) -> ReplyMarkup {
+    ReplyMarkup::from_buttons_row(&[
+        #[cfg(feature = "spoiler")]
+        SwitchSpoilerButton::new(true, spoiler, message_ids),
+        GetOriginalButton::new(tid),
+        SwitchBriefButton::new(tid, brief, *message_ids.first().unwrap()),
+    ])
+}
+
+#[derive(Default)]
+struct Options {
+    original: bool,
+    brief: bool,
+}
+
+struct TwitterSender {
+    client: Client,
+    peer_ref: PeerRef,
+    reply_to: Option<i32>,
+    tid: u64,
+    options: Options,
+    prefix: String,
+    msg: String,
+    bar: Progress,
+    wreq_client: wreq::Client,
+    headers: Vec<(&'static str, String)>,
+}
+
+impl TwitterSender {
+    pub async fn create(
+        client: Client,
+        peer_ref: PeerRef,
+        reply_to: Option<i32>,
+        tid: u64,
+        options: Options,
+    ) -> anyhow::Result<Self> {
+        info!("tid: {tid}");
+
+        let prefix = format!("[{tid}]");
+        let mid = client
+            .send_message(
+                peer_ref,
+                InputMessage::new()
+                    .text(format!("{prefix} 请等待..."))
+                    .reply_to(reply_to),
+            )
+            .await?;
+        let bar = Progress::builder(mid)
+            .style(ProgressStyle::Plain)
+            .prefix(&format!("{prefix} 媒体下载中"))
+            .build();
+        let wreq_client = get_client().build()?;
+        let headers = vec![("referer", format!("https://x.com/i/status/{tid}"))];
+
+        Ok(Self {
+            client,
+            peer_ref,
+            reply_to,
+            tid,
+            options,
+            prefix,
+            msg: String::new(),
+            bar,
+            wreq_client,
+            headers,
+        })
+    }
+
+    pub async fn run(mut self) {
+        let tweet = match get_tweet(&self.wreq_client, self.tid).await {
+            Ok(tweet) => tweet,
+            Err(e) => {
+                error!("{} 获取tweet失败: {e}", self.prefix);
+                if let Ok(mid) = self.bar.finish().await {
+                    let _ = mid.edit(&format!("{} 获取推特信息失败", self.prefix)).await;
+                }
+                return;
+            }
+        };
+        self.msg = parse_msg(&tweet, self.options.brief);
+
+        self.send_twitter(&tweet.entities).await;
+
+        if let Ok(mid) = self.bar.finish().await {
+            let _ = mid.delete().await;
+        }
+    }
+
+    async fn reply(&self, message: impl Into<InputMessage>) -> Option<Message> {
+        match self
+            .client
+            .send_message(self.peer_ref, message.into().reply_to(self.reply_to))
+            .await
+        {
+            Ok(message) => Some(message),
+            Err(e) => {
+                error!("{} 回复消息失败: {e}", self.prefix);
+                None
+            }
+        }
+    }
+
+    fn media_key(&self, human_index: usize) -> String {
+        if self.options.original {
+            format!("{}_{}_original", self.tid, human_index)
+        } else {
+            format!("{}_{}", self.tid, human_index)
+        }
+    }
+
+    async fn send_twitter(&self, entities: &types::Entities) {
+        const BATCH_SIZE: usize = 10;
+
+        let Some(entities) = &entities.media else {
+            let _ = self.reply(InputMessage::new().html(&self.msg)).await;
+            return;
+        };
+
+        let mut medias = Vec::with_capacity(TWITTER_MAX_MEDIAS_COUNT);
         let count = entities.len();
-        let mut batch_index = 0;
-        bar.set_total(count);
+        let mut sent_count = 0;
+        self.bar.set_total(count);
 
         for (index, media) in entities.into_iter().enumerate() {
-            let media_type = media.r#type.as_str();
-            let key = format!("{tid}_{}", index + 1);
+            let human_index = index + 1;
+            let key = self.media_key(human_index);
+            let cache = db::get_media(&key).await.unwrap();
 
-            let cache = db::get_media(&key).await?;
-
-            let mut input_media = if let Some(m) = cache {
+            let mut input_media = if let Some(input_media) = cache {
                 trace!("使用已发送过的媒体: {key}");
-                InputMedia::new().media(m)
+                InputMedia::new().media(input_media)
+            } else if let Some(input_media) = self.resolve_media(index, &media, &key).await {
+                input_media
             } else {
-                bar.set_prefix(&format!("[{tid}] 媒体下载中"));
-                bar.update(index + 1, None);
-
-                let (ext, url, duration_millis) = match media_type {
-                    "photo" => {
-                        let url = &media.media_url_https;
-                        let url = if url.contains('?') {
-                            format!("{}&name=orig", url)
-                        } else {
-                            format!("{}?name=orig", url)
-                        };
-                        ("jpg", url, None)
-                    }
-                    "video" | "animated_gif" => {
-                        let (video, duration_millis) = match &media.video_info {
-                            Some(video_info) => (
-                                video_info
-                                    .variants
-                                    .iter()
-                                    .max_by_key(|v| {
-                                        if v.content_type == "video/mp4" {
-                                            v.bitrate.unwrap_or(0)
-                                        } else {
-                                            0
-                                        }
-                                    })
-                                    .unwrap(),
-                                video_info.duration_millis,
-                            ),
-                            None => {
-                                error!("type={} 但 video_info 为空", media_type);
-                                bar.edit("video_info 为空");
-                                return Ok(());
-                            }
-                        };
-                        ("mp4", video.url.clone(), duration_millis)
-                    }
-                    _ => {
-                        let tip = format!("暂不支持的媒体类型: {}", media_type);
-                        error!("{tip}");
-                        bar.edit(tip);
-                        bar.finish();
-                        let _ = progress_task.await;
-                        return Ok(());
-                    }
-                };
-                let name = format!("{key}.{ext}");
-
-                let path = match stream_download(&wreq_client, &url, &name, &headers).await {
-                    Ok(path) => path,
-                    Err(e) => {
-                        let tip = format!("[{tid}] 媒体 {} 下载失败", index + 1);
-                        error!("{tip}: {e}");
-                        bar.edit(tip);
-                        bar.finish();
-                        let _ = progress_task.await;
-                        return Ok(());
-                    }
-                };
-
-                let uploaded = match client.upload_file(&path).await {
-                    Ok(uploaded) => uploaded,
-                    Err(e) => {
-                        let tip = format!("[{tid}] 媒体 {} 上传失败", index + 1);
-                        error!("{tip}: {e}");
-                        bar.edit(tip);
-                        bar.finish();
-                        let _ = progress_task.await;
-                        return Ok(());
-                    }
-                };
-
-                match media_type {
-                    "photo" => InputMedia::new().mime_type("image/jpeg").photo(uploaded),
-                    "video" | "animated_gif" => {
-                        let thumb_url = &media.media_url_https;
-                        let thumb_url = if thumb_url.contains('?') {
-                            format!("{}&name=orig", thumb_url)
-                        } else {
-                            format!("{}?name=orig", thumb_url)
-                        };
-                        let thumb_name = format!("{key}_thumb.jpg");
-                        let thumb =
-                            match stream_download(&wreq_client, &thumb_url, &thumb_name, &headers)
-                                .await
-                            {
-                                Ok(path) => match client.upload_file(path).await {
-                                    Ok(uploaded) => Some(uploaded.raw),
-                                    Err(e) => {
-                                        warn!("上传 {thumb_name} 失败: {e}");
-                                        None
-                                    }
-                                },
-                                Err(e) => {
-                                    warn!("下载 {thumb_name} 失败: {e}");
-                                    None
-                                }
-                            };
-
-                        let duration = if let Some(millis) = duration_millis {
-                            millis as f64 / 1000.0
-                        } else {
-                            match ffmpeg::get_duration(&path).await {
-                                Ok(d) => d,
-                                Err(e) => {
-                                    warn!("获取视频 ({}) 时长失败: {e}", path.display());
-                                    0.0
-                                }
-                            }
-                        };
-                        let m = tl::types::InputMediaUploadedDocument {
-                            nosound_video: true,
-                            force_file: false,
-                            spoiler: false,
-                            file: uploaded.raw,
-                            thumb,
-                            mime_type: "video/mp4".to_string(),
-                            attributes: vec![
-                                tl::types::DocumentAttributeFilename { file_name: name }.into(),
-                                tl::types::DocumentAttributeVideo {
-                                    round_message: false,
-                                    supports_streaming: true,
-                                    nosound: false,
-                                    duration,
-                                    w: media.original_info.width,
-                                    h: media.original_info.height,
-                                    preload_prefix_size: None,
-                                    video_start_ts: None,
-                                    video_codec: None,
-                                }
-                                .into(),
-                            ],
-                            stickers: None,
-                            ttl_seconds: None,
-                            video_cover: None,
-                            video_timestamp: None,
-                        };
-                        InputMedia::new().media(m)
-                    }
-                    _ => {
-                        warn!("不支持的媒体类型: {}", media_type);
-                        continue;
-                    }
-                }
+                return;
             };
 
             if medias.len() == 0 {
-                let mut text = Cow::Borrowed(msg.as_str());
+                let mut text = Cow::Borrowed(self.msg.as_str());
                 if count > 10 {
                     write!(
                         text.to_mut(),
@@ -322,7 +421,7 @@ async fn send_twitter(
                     )
                     .unwrap();
                 }
-                input_media = input_media.html(text).reply_to(Some(msg_id));
+                input_media = input_media.html(text).reply_to(self.reply_to);
             }
             medias.push(input_media);
 
@@ -330,20 +429,18 @@ async fn send_twitter(
                 let chunk = std::mem::take(&mut medias);
                 let chunk_size = chunk.len();
 
-                let messages = match client.send_album(peer_ref, chunk).await {
-                    Ok(m) => m,
+                let messages = match self.client.send_album(self.peer_ref, chunk).await {
+                    Ok(messages) => messages,
                     Err(e) => {
-                        let tip = format!("[{tid}] 媒体发送失败");
+                        let tip = format!("{} 媒体发送失败", self.prefix);
                         error!("{tip}: {e:?}");
-                        bar.edit(tip);
-                        bar.finish();
-                        let _ = progress_task.await;
-                        return Ok(());
+                        let _ = self.reply(&tip).await;
+                        return;
                     }
                 };
 
-                for (i, message) in messages.into_iter().enumerate() {
-                    let key = format!("{tid}_{}", batch_index + i + 1);
+                for (i, message) in messages.iter().enumerate() {
+                    let key = self.media_key(sent_count + i + 1);
                     if let Some(m) = message {
                         match db::insert_from_message(&m, Some(&key)).await {
                             Ok(_) => {
@@ -356,228 +453,206 @@ async fn send_twitter(
                     }
                 }
 
-                batch_index += chunk_size;
+                let message_ids: Vec<i32> =
+                    messages.iter().map(|m| m.as_ref().unwrap().id()).collect();
+                let reply_markup =
+                    complete_buttons(self.tid, false, !self.options.brief, &message_ids);
+                let _ = self
+                    .reply(
+                        InputMessage::new()
+                            .text(format!("{} 解析完成", self.prefix))
+                            .reply_markup(reply_markup),
+                    )
+                    .await;
 
-                bar.rebuild(client.clone());
+                sent_count += chunk_size;
+
+                self.bar.rebuild(self.client.clone());
             }
         }
-
-        let reply_markup =
-            ReplyMarkup::from_buttons_row(&[GetOriginalButton::new(tid.parse().unwrap()).raw]);
-        if let Err(e) = client
-            .send_message(
-                peer_ref,
-                InputMessage::new()
-                    .text(format!("[{tid}] 解析完成"))
-                    .reply_to(Some(msg_id))
-                    .reply_markup(reply_markup),
-            )
-            .await
-        {
-            error!("发送消息失败: {e}");
-        }
-    } else {
-        client
-            .send_message(
-                peer_ref,
-                InputMessage::new().html(msg).reply_to(Some(msg_id)),
-            )
-            .await?;
     }
 
-    bar.delete();
-    let _ = progress_task.await;
+    async fn resolve_media(
+        &self,
+        index: usize,
+        media: &types::MediaEntity,
+        key: &str,
+    ) -> Option<InputMedia> {
+        self.bar.set_prefix(&format!("{} 媒体下载中", self.prefix));
+        self.bar.update(index + 1, None);
 
-    Ok(())
-}
+        let Some(media) = Media::new(media, &self.prefix) else {
+            let _ = self
+                .reply(&format!("{} 暂不支持的媒体类型", self.prefix))
+                .await;
+            return None;
+        };
 
-pub struct GetOriginalButton {
-    pub raw: Button,
-}
-
-impl GetOriginalButton {
-    const ID: [u8; 4] = id!("twitter_get_original");
-
-    pub fn new(tid: u64) -> Self {
-        let mut data = Vec::new();
-        data.extend_from_slice(&Self::ID);
-        data.extend_from_slice(&tid.to_le_bytes());
-        let raw = Button::data("获取原图", data);
-        Self { raw }
-    }
-
-    pub fn from_data(data: &[u8]) -> Option<u64> {
-        if &data[..4] == Self::ID {
-            let tid = u64::from_le_bytes(data[4..].try_into().unwrap());
-            Some(tid)
-        } else {
-            None
-        }
-    }
-}
-
-async fn send_original(client: Client, callback: CallbackQuery, tid: u64) {
-    info!("[send_original] tid: {}", &tid);
-
-    let peer_id = callback.peer_id();
-    let peer_ref = callback
-        .peer_ref()
-        .await
-        .ok()
-        .and_then(|x| x)
-        .unwrap_or_else(|| peer_id.to_ambient_ref());
-    let mid = match client
-        .send_message(
-            peer_ref,
-            InputMessage::new().text(format!("[{tid}] 请等待...")),
-        )
-        .await
-    {
-        Ok(m) => m,
-        Err(e) => {
-            error!("发送消息失败: {e}");
-            let _ = callback.answer().alert("消息发送失败").send().await;
-            return;
-        }
-    };
-
-    let wreq_client = get_client().build().unwrap();
-    let tweet = match get_tweet(&wreq_client, &tid.to_string()).await {
-        Ok(tweet) => tweet,
-        Err(e) => {
-            let tip = format!("[{tid}] {e}");
-            let _ = mid.edit(tip).await;
-            let _ = callback.answer().send().await;
-            return;
-        }
-    };
-
-    let mut medias = Vec::new();
-    if let Some(entities) = &tweet.entities().media {
-        let headers = Vec::new();
-        let count = entities.len();
-        for (index, media) in entities.into_iter().enumerate() {
-            let media_type = media.r#type.as_str();
-            let key = format!("{tid}_{}_original", index + 1);
-
-            let cache = db::get_media(&key).await.ok().and_then(|v| v);
-
-            let input_media = if let Some(m) = cache {
-                trace!("使用已发送过的文件: {key}");
-                m
-            } else {
-                let tip = format!("[{tid}] 媒体下载中 {} / {}...", index + 1, count);
-                info!("{tip}");
-                let _ = mid.edit(tip).await;
-
-                let (ext, url, mime_type) = match media_type {
-                    "photo" => {
-                        let url = &media.media_url_https;
-                        let url = if url.contains('?') {
-                            format!("{}&name=orig", url)
-                        } else {
-                            format!("{}?name=orig", url)
-                        };
-                        ("jpg", url, "image/jpeg")
-                    }
-                    "video" | "animated_gif" => {
-                        let video = media
-                            .video_info
-                            .as_ref()
-                            .unwrap()
-                            .variants
-                            .iter()
-                            .max_by_key(|v| {
-                                if v.content_type == "video/mp4" {
-                                    v.bitrate.unwrap_or(0)
-                                } else {
-                                    0
-                                }
-                            });
-                        ("mp4", video.unwrap().url.clone(), "video/mp4")
-                    }
-                    _ => {
-                        warn!("不支持的媒体类型: {}", media_type);
-                        continue;
-                    }
-                };
-                let name = format!("{key}.{ext}");
-
-                let path = match stream_download(&wreq_client, &url, &name, &headers).await {
-                    Ok(path) => path,
-                    Err(e) => {
-                        let tip = format!("[{tid}] 媒体 {} 下载失败", index + 1);
-                        error!("{tip}: {e}");
-                        let _ = mid.edit(tip).await;
-                        let _ = callback.answer().send().await;
-                        return;
-                    }
-                };
-
-                let tip = format!("[{tid}] 媒体上传中 {} / {}...", index + 1, count);
-                info!("{tip}");
-                let _ = mid.edit(tip).await;
-                let Ok(uploaded) = client.upload_file(path).await else {
-                    let _ = mid
-                        .edit(format!("[{tid}] 媒体 {} 上传失败", index + 1))
-                        .await;
-                    let _ = callback.answer().send().await;
-                    return;
-                };
-
-                tl::types::InputMediaUploadedDocument {
-                    nosound_video: true,
-                    force_file: true,
-                    spoiler: false,
-                    file: uploaded.raw,
-                    thumb: None,
-                    mime_type: mime_type.to_string(),
-                    attributes: vec![
-                        tl::types::DocumentAttributeFilename { file_name: name }.into(),
-                    ],
-                    stickers: None,
-                    ttl_seconds: None,
-                    video_cover: None,
-                    video_timestamp: None,
-                }
-                .into()
-            };
-
-            medias.push(InputMedia::new().media(input_media));
-        }
-    }
-
-    if medias.is_empty() {
-        let _ = client
-            .send_message(peer_ref, InputMessage::new().text("该推文不存在媒体"))
-            .await;
-    } else {
-        let messages = match client.send_album(peer_ref, medias).await {
-            Ok(m) => m,
+        let url = media.url();
+        let ext = media.ext();
+        let name = format!("{key}.{ext}");
+        let path = match stream_download(&self.wreq_client, &url, &name, &self.headers).await {
+            Ok(path) => path,
             Err(e) => {
-                let text = format!("[{tid}] 媒体发送失败");
-                error!("{text}: {e:?}");
-                let _ = mid.edit(text).await;
-                let _ = callback.answer().send().await;
-                return;
+                let tip = format!("{} 媒体 {} 下载失败", self.prefix, index + 1);
+                error!("{tip}: {e}");
+                let _ = self.reply(&tip).await;
+                return None;
             }
         };
 
-        for (index, message) in messages.into_iter().enumerate() {
-            let key = format!("{tid}_{}_original", index + 1);
-            if let Some(m) = message {
-                match db::insert_from_message(&m, Some(&key)).await {
-                    Ok(_) => {
-                        trace!("添加缓存媒体: {key}");
+        let uploaded = match self.client.upload_file(&path).await {
+            Ok(uploaded) => uploaded,
+            Err(e) => {
+                let tip = format!("{} 媒体 {} 上传失败", self.prefix, index + 1);
+                error!("{tip}: {e}");
+                let _ = self.reply(&tip).await;
+                return None;
+            }
+        };
+
+        Some(media.build_media(self, &path, uploaded, key).await)
+    }
+}
+
+enum Media<'a> {
+    Photo {
+        url: String,
+    },
+    Video {
+        url: &'a str,
+        thumb_url: &'a str,
+        width: i32,
+        height: i32,
+        video_info: &'a types::VideoInfo,
+    },
+}
+
+impl<'a> Media<'a> {
+    pub fn new(media: &'a types::MediaEntity, prefix: &str) -> Option<Self> {
+        match media.r#type.as_str() {
+            "photo" => {
+                let url = &media.media_url_https;
+                let url = if url.contains('?') {
+                    format!("{}&name=orig", url)
+                } else {
+                    format!("{}?name=orig", url)
+                };
+
+                Some(Self::Photo { url })
+            }
+            "video" | "animated_gif" => {
+                let Some(video_info) = &media.video_info else {
+                    error!("type={} 但 video_info 为空", media.r#type);
+                    return None;
+                };
+                let video = &video_info.variants.iter().max_by_key(|v| {
+                    if v.content_type == "video/mp4" {
+                        v.bitrate.unwrap_or(0)
+                    } else {
+                        0
                     }
-                    Err(e) => {
-                        error!("添加缓存媒体 {key} 失败: {e}");
-                    }
+                })?;
+                info!(
+                    "{} use video bitrate: {}",
+                    prefix,
+                    video.bitrate.unwrap_or(0)
+                );
+
+                Some(Self::Video {
+                    url: &video.url,
+                    thumb_url: &media.media_url_https,
+                    width: media.original_info.width,
+                    height: media.original_info.height,
+                    video_info: &video_info,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    pub fn ext(&self) -> &'static str {
+        match self {
+            Self::Photo { .. } => "jpg",
+            Self::Video { .. } => "mp4",
+        }
+    }
+
+    pub fn url(&self) -> &str {
+        match self {
+            Self::Photo { url } => url,
+            Self::Video { url, .. } => url,
+        }
+    }
+
+    pub async fn build_media(
+        self,
+        sender: &TwitterSender,
+        path: &PathBuf,
+        uploaded: Uploaded,
+        key: &str,
+    ) -> InputMedia {
+        if sender.options.original {
+            InputMedia::new().document(uploaded)
+        } else {
+            match self {
+                Self::Photo { .. } => InputMedia::new().mime_type("image/jpeg").photo(uploaded),
+                Self::Video {
+                    thumb_url,
+                    width,
+                    height,
+                    video_info,
+                    ..
+                } => {
+                    let thumb_url = if thumb_url.contains('?') {
+                        format!("{}&name=orig", thumb_url)
+                    } else {
+                        format!("{}?name=orig", thumb_url)
+                    };
+                    let thumb_name = format!("{key}_thumb.jpg");
+                    let thumb = match stream_download(
+                        &sender.wreq_client,
+                        &thumb_url,
+                        &thumb_name,
+                        &sender.headers,
+                    )
+                    .await
+                    {
+                        Ok(path) => match sender.client.upload_file(path).await {
+                            Ok(uploaded) => Some(uploaded),
+                            Err(e) => {
+                                warn!("上传 {thumb_name} 失败: {e}");
+                                None
+                            }
+                        },
+                        Err(e) => {
+                            warn!("下载 {thumb_name} 失败: {e}");
+                            None
+                        }
+                    };
+
+                    let duration = if let Some(millis) = video_info.duration_millis {
+                        Duration::from_millis(millis.into())
+                    } else {
+                        match ffmpeg::get_duration(&path).await {
+                            Ok(duration) => duration,
+                            Err(e) => {
+                                warn!("获取视频 ({}) 时长失败: {e}", path.display());
+                                Duration::ZERO
+                            }
+                        }
+                    };
+
+                    InputMedia::new().media(
+                        InputVideo::new(uploaded)
+                            .thumb(thumb)
+                            .mime_type("video/mp4")
+                            .supports_streaming(true)
+                            .duration(duration)
+                            .size(width, height),
+                    )
                 }
             }
         }
     }
-
-    let _ = mid.delete().await;
-    let _ = callback.answer().send().await;
 }
