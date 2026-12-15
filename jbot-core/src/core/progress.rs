@@ -1,6 +1,6 @@
 use std::fmt::Write;
-use std::iter::repeat;
-use std::ops::ControlFlow;
+use std::iter::repeat_n;
+use std::ops::{ControlFlow, Deref};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -9,6 +9,7 @@ use grammers_client::client::Client;
 use grammers_client::message::{InputMessage, Message};
 use tokio::io::{self, AsyncRead, ReadBuf};
 use tokio::sync::mpsc;
+use tokio::task::{JoinError, JoinHandle};
 use tracing::error;
 
 const UPDATE_LIMIT: Duration = Duration::from_secs(1);
@@ -34,7 +35,7 @@ enum Command {
     SetPrefix(String),
     Quit,
     Delete,
-    Edit(InputMessage),
+    Edit(Box<InputMessage>),
     Rebuild { client: Client },
 }
 
@@ -44,7 +45,12 @@ struct Rebuilding {
 
 pub struct Progress {
     pub handle: ProgressHandle,
-    pub runner: ProgressRunner,
+    task: JoinHandle<Message>,
+}
+
+pub struct ProgressBuilder {
+    handle: ProgressHandle,
+    runner: ProgressRunner,
 }
 
 #[derive(Clone)]
@@ -66,6 +72,25 @@ pub struct ProgressRunner {
 }
 
 impl Progress {
+    pub fn builder(mid: Message) -> ProgressBuilder {
+        ProgressBuilder::new(mid)
+    }
+
+    pub async fn finish(self) -> Result<Message, JoinError> {
+        self.handle.quit();
+        self.task.await
+    }
+}
+
+impl Deref for Progress {
+    type Target = ProgressHandle;
+
+    fn deref(&self) -> &ProgressHandle {
+        &self.handle
+    }
+}
+
+impl ProgressBuilder {
     pub fn new(mid: Message) -> Self {
         let now = Instant::now();
         let (tx, rx) = mpsc::unbounded_channel();
@@ -84,6 +109,13 @@ impl Progress {
                 last_text: None,
                 message_id_invalid: false,
             },
+        }
+    }
+
+    pub fn build(self) -> Progress {
+        Progress {
+            handle: self.handle,
+            task: tokio::spawn(self.runner.run()),
         }
     }
 
@@ -124,7 +156,7 @@ impl ProgressHandle {
         self.0.send(Command::SetStyle(style)).is_ok()
     }
 
-    pub fn finish(&self) -> bool {
+    pub fn quit(&self) -> bool {
         self.0.send(Command::Quit).is_ok()
     }
 
@@ -133,7 +165,7 @@ impl ProgressHandle {
     }
 
     pub fn edit<M: Into<InputMessage>>(&self, message: M) -> bool {
-        self.0.send(Command::Edit(message.into())).is_ok()
+        self.0.send(Command::Edit(Box::new(message.into()))).is_ok()
     }
 
     pub fn rebuild(&self, client: Client) -> bool {
@@ -193,7 +225,7 @@ impl ProgressRunner {
                 ControlFlow::Break(())
             }
             Command::Edit(message) => {
-                self.edit(message).await;
+                self.edit(*message).await;
                 ControlFlow::Continue(())
             }
             Command::Rebuild { client } => {
@@ -250,10 +282,10 @@ impl ProgressRunner {
         let mut text = String::with_capacity(self.prefix.len() + CELLS * 3 + 48);
         text.push_str(&self.prefix);
         text.push('[');
-        text.extend(repeat(Self::CHARS[8]).take(full));
+        text.extend(repeat_n(Self::CHARS[8], full));
         if x != STEPS {
             text.push(Self::CHARS[part]);
-            text.extend(repeat(Self::CHARS[0]).take(CELLS - full - 1));
+            text.extend(repeat_n(Self::CHARS[0], CELLS - full - 1));
         }
         text.push(']');
         text.push(' ');

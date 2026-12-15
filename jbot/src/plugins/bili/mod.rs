@@ -5,15 +5,17 @@ use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use grammers_client::Client;
+use grammers_client::media::InputVideo;
 use grammers_client::message::{Button, InputMessage, Message, ReplyMarkup};
 use grammers_client::update::Update;
 use grammers_session::storages::SqliteSession;
 use grammers_session::types::{PeerId, PeerKind, PeerRef};
 use grammers_tl_types as tl;
 use jb_core::bili::is_pcdn;
-use jb_core::bili::types::{BiliId, DurlInfo};
+use jb_core::bili::types::{self, BiliId};
 use jbot_core::curl::{get_client, stream_download, stream_download_with_callback};
 use jbot_core::database as db;
 use jbot_core::progress::{Progress, ProgressStyle};
@@ -24,6 +26,7 @@ use tokio::fs;
 use tokio::sync::{Mutex, oneshot};
 use tracing::{error, info, warn};
 use url::Url;
+use wreq::redirect::Policy;
 
 use self::data_source::{get_bili, get_playurl, parse_msg};
 
@@ -137,9 +140,24 @@ async fn handler(client: Client, message: Arc<Message>) {
             let _ = message.reply("avid/bvid 解析错误").await;
             return;
         };
-        if let Err(e) = send_bili(client.clone(), peer_ref, Some(msg_id), aid, bvid, None).await {
-            error!("发送bili失败: {e:?}");
-        }
+
+        let sender = match BiliSender::create(
+            client.clone(),
+            peer_ref,
+            Some(msg_id),
+            aid,
+            &bvid,
+            None,
+        )
+        .await
+        {
+            Ok(sender) => sender,
+            Err(e) => {
+                error!("发送bili失败: {e:?}");
+                return;
+            }
+        };
+        sender.run().await;
     }
 
     if !matched && starts_with_bili {
@@ -174,117 +192,221 @@ async fn callback_handler(client: Client, update: Update, _session: Arc<SqliteSe
                 };
                 let _ = callback.answer().send().await;
 
-                if let Err(e) =
-                    send_bili(client.clone(), peer_ref, msg_id, aid, bvid, Some(p)).await
-                {
-                    error!("发送bili失败: {e:?}");
-                }
+                let sender =
+                    match BiliSender::create(client.clone(), peer_ref, msg_id, aid, &bvid, Some(p))
+                        .await
+                    {
+                        Ok(sender) => sender,
+                        Err(e) => {
+                            error!("创建 BiliSender 失败: {e}");
+                            return;
+                        }
+                    };
+                sender.run().await;
             }
         }
         _ => {}
     }
 }
 
-async fn send_bili(
+struct BiliSender {
     client: Client,
     peer_ref: PeerRef,
-    msg_id: Option<i32>,
+    reply_to: Option<i32>,
     aid: u64,
     bvid: String,
     p: Option<u16>,
-) -> anyhow::Result<()> {
-    info!(aid, bvid, ?p, "send_bili");
+    prefix: String,
+    msg: String,
+    bar: Progress,
+    wreq_client: wreq::Client,
+    headers: Vec<(&'static str, String)>,
+}
 
-    let prefix = format!(
-        "[{bvid}{}]",
-        if let Some(some_p) = p {
-            format!(" P{}", some_p)
-        } else {
-            String::new()
-        }
-    );
-    let mid = client
-        .send_message(
+impl BiliSender {
+    pub async fn create(
+        client: Client,
+        peer_ref: PeerRef,
+        reply_to: Option<i32>,
+        aid: u64,
+        bvid: &str,
+        p: Option<u16>,
+    ) -> anyhow::Result<Self> {
+        info!(aid, bvid, ?p, "BiliSender::create");
+
+        let prefix = format!(
+            "[{bvid}{}]",
+            if let Some(some_p) = p {
+                format!(" P{}", some_p)
+            } else {
+                String::new()
+            }
+        );
+        let mid = client
+            .send_message(
+                peer_ref,
+                InputMessage::new()
+                    .text(format!("{prefix} 请等待..."))
+                    .reply_to(reply_to),
+            )
+            .await?;
+        let bar = Progress::builder(mid).build();
+        let wreq_client = get_client().redirect(Policy::limited(1)).build()?;
+        let referer = format!("https://www.bilibili.com/video/{}/", bvid);
+        let headers = vec![("referer", referer)];
+
+        Ok(Self {
+            client,
             peer_ref,
-            InputMessage::new()
-                .text(format!("{prefix} 请等待..."))
-                .reply_to(msg_id),
-        )
-        .await?;
-    let Progress {
-        handle: bar,
-        runner,
-    } = Progress::new(mid);
-    let progress_task = tokio::spawn(runner.run());
-
-    let wreq_client = get_client().build()?;
-    let referer = format!("https://www.bilibili.com/video/{}/", bvid);
-    let headers = vec![("referer", referer)];
-
-    let info = match get_bili(&wreq_client, aid, &bvid).await {
-        Ok(info) => info,
-        Err(e) => {
-            client
-                .send_message(
-                    peer_ref,
-                    InputMessage::new().text(e.to_string()).reply_to(msg_id),
-                )
-                .await?;
-            return Ok(());
-        }
-    };
-
-    // 分P选择
-    if info.pages.len() > 2 && p.is_none() {
-        let len = info.pages.len() as u16;
-        let buttons: Vec<Button> = (1..=len).map(|p| GetBiliPageButton::new(aid, p)).collect();
-        let buttons = group_buttons(buttons);
-        let reply_markup = ReplyMarkup::from_buttons(&buttons);
-        bar.finish();
-        let mid = progress_task.await?;
-        mid.edit(
-            InputMessage::new()
-                .text("检测到分P视频，请选择分集:")
-                .reply_markup(reply_markup),
-        )
-        .await?;
-        return Ok(());
+            reply_to,
+            aid,
+            bvid: bvid.to_string(),
+            p,
+            prefix,
+            msg: String::new(),
+            bar,
+            wreq_client,
+            headers,
+        })
     }
 
-    let Ok((msg, page, pic)) = parse_msg(info, p.unwrap_or(1)) else {
-        bar.edit("视频分P 不存在");
-        bar.finish();
-        let _ = progress_task.await;
-        return Ok(());
-    };
-    let cid = page.cid;
-    let duration: f64 = page.duration.into();
-    let w: i32 = page.dimension.width.into();
-    let h: i32 = page.dimension.height.into();
-    let first_frame = page.first_frame.as_ref().unwrap_or(&pic);
+    async fn reply(&self, message: impl Into<InputMessage>) -> Option<Message> {
+        match self
+            .client
+            .send_message(self.peer_ref, message.into().reply_to(self.reply_to))
+            .await
+        {
+            Ok(message) => Some(message),
+            Err(e) => {
+                error!("{} 回复失败: {e}", self.prefix);
+                None
+            }
+        }
+    }
 
-    let key = format!("{bvid}_{cid}");
+    pub async fn run(mut self) {
+        let info = match get_bili(&self.wreq_client, self.aid, &self.bvid).await {
+            Ok(info) => info,
+            Err(e) => {
+                error!("获取 bili 失败: {e}");
+                if let Ok(mid) = self.bar.finish().await {
+                    let _ = mid.edit(&format!("{} 获取信息失败", self.prefix)).await;
+                }
+                return;
+            }
+        };
 
-    let input_media: Option<tl::enums::InputMedia> = if let Some(media) =
-        db::get_media(&key).await?
-    {
-        info!("使用已发送过的媒体: {key}");
-        Some(media)
-    } else {
-        let playurl = match get_playurl(&wreq_client, aid, &bvid, cid, None).await {
+        let Ok(len) = u16::try_from(info.pages.len()) else {
+            return;
+        };
+        if len < 2 {
+            self.p = Some(1);
+        }
+        let Some(p) = self.p else {
+            let buttons: Vec<Button> = (1..=len)
+                .map(|p| GetBiliPageButton::new(self.aid, p))
+                .collect();
+            let buttons = group_buttons(buttons);
+            let reply_markup = ReplyMarkup::from_buttons(&buttons);
+
+            if let Ok(mid) = self.bar.finish().await {
+                let _ = mid
+                    .edit(
+                        InputMessage::new()
+                            .text("检测到分P视频，请选择分集:")
+                            .reply_markup(reply_markup),
+                    )
+                    .await;
+            }
+            return;
+        };
+
+        let Ok((msg, page, pic)) = parse_msg(info, p) else {
+            if let Ok(mid) = self.bar.finish().await {
+                let _ = mid.edit(format!("{} 视频分P 不存在", self.prefix)).await;
+            }
+            return;
+        };
+        self.msg = msg;
+
+        self.send_video(&page, &pic).await;
+
+        let key = format!("{}_{}", self.bvid, page.cid);
+        self.send_pic(&pic, &key).await;
+
+        if let Ok(mid) = self.bar.finish().await {
+            let _ = mid.delete().await;
+        }
+    }
+
+    async fn send_video(&self, page: &types::Page, pic: &str) {
+        let cid = page.cid;
+        let key = format!("{}_{}", self.bvid, cid);
+
+        let input_media: Option<tl::enums::InputMedia> =
+            if let Some(media) = db::get_media(&key).await.unwrap() {
+                info!("使用已发送过的媒体: {key}");
+                Some(media)
+            } else {
+                self.resolve_video(page, &key, pic).await
+            };
+
+        let mut input_message = InputMessage::new().html(&self.msg).reply_to(self.reply_to);
+        if let Some(m) = input_media {
+            input_message = input_message.media(m);
+        }
+
+        let message = match self.client.send_message(self.peer_ref, input_message).await {
+            Ok(message) => message,
+            Err(e) => {
+                error!("消息发送失败: {e}");
+                return;
+            }
+        };
+
+        match db::insert_from_message(&message, Some(&key)).await {
+            Ok(_) => {
+                info!("添加缓存视频: {key}");
+            }
+            Err(e) => {
+                error!("添加缓存视频 {key} 失败: {e}");
+            }
+        }
+    }
+
+    async fn resolve_video(
+        &self,
+        page: &types::Page,
+        key: &str,
+        pic: &str,
+    ) -> Option<tl::enums::InputMedia> {
+        let cid = page.cid;
+        let duration = Duration::from_secs(page.duration as u64);
+        let w: i32 = page.dimension.width.into();
+        let h: i32 = page.dimension.height.into();
+        let first_frame = page.first_frame.as_deref().unwrap_or(pic);
+
+        let playurl = match get_playurl(&self.wreq_client, self.aid, &self.bvid, cid, None).await {
             Ok(p) => p,
             Err(e) => {
-                bar.edit(&e.to_string());
-                bar.finish();
-                let _ = progress_task.await;
-                return Ok(());
+                error!("{} 获取视频流失败: {e}", self.prefix);
+                self.reply(&format!("{} 获取视频流信息失败", self.prefix))
+                    .await;
+                return None;
             }
         };
 
         let thumb_name = format!("{key}_thumb.jpg");
-        let thumb = match stream_download(&wreq_client, &first_frame, &thumb_name, &headers).await {
-            Ok(path) => match client.upload_file(path).await {
-                Ok(uploaded) => Some(uploaded.raw),
+        let thumb = match stream_download(
+            &self.wreq_client,
+            &first_frame,
+            &thumb_name,
+            &self.headers,
+        )
+        .await
+        {
+            Ok(path) => match self.client.upload_file(path).await {
+                Ok(uploaded) => Some(uploaded),
                 Err(e) => {
                     warn!("上传 {thumb_name} 失败: {e}");
                     None
@@ -324,7 +446,7 @@ async fn send_bili(
         }
 
         if let Some(ref durl) = playurl.durl {
-            let DurlInfo {
+            let types::DurlInfo {
                 url, backup_url, ..
             } = durl.iter().next().unwrap();
             let mut urls =
@@ -342,252 +464,152 @@ async fn send_bili(
             });
         }
 
-        match videos.into_iter().max_by_key(|x| x.id) {
-            None => None,
-            Some(video) => {
-                info!("{prefix} 使用 video id: {}", video.id);
+        let video = videos.into_iter().max_by_key(|x| x.id)?;
 
-                let video_name = format!("{key}_video.mp4");
+        info!("{} 使用 video id: {}", self.prefix, video.id);
+        let video_name = format!("{key}_video.mp4");
+        let Some(video_path) = self.resolve_stream(&video.urls, "视频", &video_name).await else {
+            return None;
+        };
 
-                let mut urls = video.urls.iter();
-                let mut i = 0;
-                let video_path = loop {
-                    let url = match urls.next() {
-                        Some(url) => {
-                            let u = Url::parse(url).unwrap();
-                            let host = u.host_str().unwrap();
-                            if is_pcdn(host) {
-                                continue;
-                            }
+        let name = format!("{key}.mp4");
 
-                            info!("CDN: {}", host);
-                            url
-                        }
-                        None => {
-                            error!("{prefix} 所有视频下载尝试失败");
-                            let tip = format!("{prefix} 所有视频下载尝试失败，请重试");
-                            bar.edit(tip);
-                            bar.finish();
-                            let _ = progress_task.await;
-                            return Ok(());
-                        }
-                    };
-
-                    let tip = format!(
-                        "{prefix} 下载视频中{}...",
-                        if i == 0 {
-                            String::new()
-                        } else {
-                            format!(" (重试 {i})")
-                        }
-                    );
-                    info!("{tip}");
-                    bar.set_style(ProgressStyle::Size);
-                    bar.set_prefix(&tip);
-
-                    match stream_download_with_callback(
-                        &wreq_client,
-                        url,
-                        &video_name,
-                        &headers,
-                        |downloaded, total| {
-                            bar.update(downloaded, total);
-                        },
-                    )
-                    .await
-                    {
-                        Ok(path) => break path,
-                        Err(e) => {
-                            warn!("{prefix} i={i} 视频下载失败: {e}");
-                        }
-                    }
-
-                    i += 1;
+        let path = match audios.into_iter().max_by_key(|x| x.id) {
+            None => video_path,
+            Some(audio) => {
+                info!("使用 audio id: {}", audio.id);
+                let audio_name = format!("{key}_audio.mp4");
+                let Some(audio_path) = self.resolve_stream(&audio.urls, "音频", &audio_name).await
+                else {
+                    return None;
                 };
 
-                let name = format!("{key}.mp4");
-
-                let path = match audios.into_iter().max_by_key(|x| x.id) {
-                    None => video_path,
-                    Some(audio) => {
-                        info!("使用 audio id: {}", audio.id);
-
-                        let audio_name = format!("{key}_audio.mp4");
-
-                        let mut urls = audio.urls.iter();
-                        let mut i = 0;
-                        let audio_path = loop {
-                            let url = match urls.next() {
-                                Some(url) => {
-                                    let u = Url::parse(url).unwrap();
-                                    let host = u.host_str().unwrap();
-                                    if is_pcdn(host) {
-                                        continue;
-                                    }
-
-                                    info!("CDN: {}", host);
-                                    url
-                                }
-                                None => {
-                                    error!("{prefix} 所有音频下载尝试失败");
-                                    let tip = format!("{prefix} 所有音频下载尝试失败，请重试");
-                                    bar.edit(tip);
-                                    bar.finish();
-                                    let _ = progress_task.await;
-                                    return Ok(());
-                                }
-                            };
-
-                            let tip = format!(
-                                "{prefix} 下载音频中{}...",
-                                if i == 0 {
-                                    String::new()
-                                } else {
-                                    format!(" (重试 {i})")
-                                }
-                            );
-                            info!("{tip}");
-                            bar.set_style(ProgressStyle::Size);
-                            bar.set_prefix(&tip);
-
-                            match stream_download_with_callback(
-                                &wreq_client,
-                                &url,
-                                &audio_name,
-                                &headers,
-                                |downloaded, total| {
-                                    bar.update(downloaded, total);
-                                },
-                            )
-                            .await
-                            {
-                                Ok(audio_path) => break audio_path,
-                                Err(e) => {
-                                    warn!("{prefix} i={i} 音频下载失败: {e}");
-                                }
-                            }
-
-                            i += 1;
-                        };
-
-                        let tip = format!("{prefix} 处理中...");
-                        info!("{tip}");
-                        bar.set_style(ProgressStyle::Time);
-                        bar.set_prefix(&tip);
-
-                        match merge_media(audio_path, video_path, &name, |current, total| {
-                            bar.update(current, total);
-                        })
-                        .await
-                        {
-                            Ok(p) => p,
-                            Err(e) => {
-                                let tip = format!("{prefix} 视频处理失败");
-                                error!("{tip}: {e}");
-                                bar.edit(tip);
-                                bar.finish();
-                                let _ = progress_task.await;
-                                return Ok(());
-                            }
-                        }
-                    }
-                };
-
-                let tip = format!("{prefix} 上传中...");
+                let tip = format!("{} 处理中...", self.prefix);
                 info!("{tip}");
-                bar.set_style(ProgressStyle::Size);
-                bar.set_prefix(&tip);
-                let Ok(uploaded) = upload_file_with_progress(&client, path, |uploaded, total| {
-                    bar.update(uploaded, Some(total));
+                self.bar.set_style(ProgressStyle::Time);
+                self.bar.set_prefix(&tip);
+
+                match merge_media(audio_path, video_path, &name, |current, total| {
+                    self.bar.update(current, total);
                 })
                 .await
-                else {
-                    let tip = format!("{prefix} 上传失败");
-                    error!("{tip}");
-                    bar.edit(tip);
-                    bar.finish();
-                    let _ = progress_task.await;
-                    return Ok(());
-                };
-
-                Some(
-                    tl::types::InputMediaUploadedDocument {
-                        nosound_video: true,
-                        force_file: false,
-                        spoiler: false,
-                        file: uploaded.raw,
-                        thumb,
-                        mime_type: "video/mp4".to_string(),
-                        attributes: vec![
-                            tl::types::DocumentAttributeFilename { file_name: name }.into(),
-                            tl::types::DocumentAttributeVideo {
-                                round_message: false,
-                                supports_streaming: true,
-                                nosound: false,
-                                duration,
-                                w,
-                                h,
-                                preload_prefix_size: None,
-                                video_start_ts: None,
-                                video_codec: None,
-                            }
-                            .into(),
-                        ],
-                        stickers: None,
-                        ttl_seconds: None,
-                        video_cover: None,
-                        video_timestamp: None,
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let tip = format!("{} 音视频流合并失败", self.prefix);
+                        error!("{tip}: {e}");
+                        let _ = self.reply(&tip).await;
+                        return None;
                     }
-                    .into(),
-                )
+                }
             }
-        }
-    };
+        };
 
-    let mut input_message = InputMessage::new().html(msg).reply_to(msg_id);
-    if let Some(m) = input_media {
-        input_message = input_message.media(m);
-    }
-    match client.send_message(peer_ref, input_message).await {
-        Ok(message) => match db::insert_from_message(&message, Some(&key)).await {
-            Ok(_) => {
-                info!("添加缓存视频: {key}");
-            }
-            Err(e) => {
-                error!("添加缓存视频 {key} 失败: {e}");
-            }
-        },
-        Err(e) => {
-            error!("消息发送失败: {e}");
-        }
-    };
+        let tip = format!("{} 上传中...", self.prefix);
+        info!("{tip}");
+        self.bar.set_style(ProgressStyle::Size);
+        self.bar.set_prefix(&tip);
+        let Ok(uploaded) = upload_file_with_progress(&self.client, path, |uploaded, total| {
+            self.bar.update(uploaded, Some(total));
+        })
+        .await
+        else {
+            let tip = format!("{} 上传失败", self.prefix);
+            let _ = self.reply(&tip).await;
+            return None;
+        };
 
-    bar.delete();
-    let _ = progress_task.await;
-
-    // 封面
-    let name = format!("{key}_pic.jpg");
-    let path = match stream_download(&wreq_client, &pic, &name, &headers).await {
-        Ok(path) => path,
-        Err(e) => {
-            error!("{prefix} 封面下载失败: {e}");
-            return Ok(());
-        }
-    };
-
-    let Ok(uploaded) = client.upload_file(path).await else {
-        error!("{prefix} 上传封面失败");
-        return Ok(());
-    };
-
-    client
-        .send_message(
-            peer_ref,
-            InputMessage::new().photo(uploaded).reply_to(msg_id),
+        Some(
+            InputVideo::new(uploaded)
+                .spoiler(false)
+                .thumb(thumb)
+                .mime_type("video/mp4")
+                .duration(duration)
+                .size(w, h)
+                .supports_streaming(true)
+                .into(),
         )
-        .await?;
+    }
 
-    Ok(())
+    async fn resolve_stream<'a>(
+        &self,
+        urls: &[Cow<'a, str>],
+        ty: &'static str,
+        file_name: &str,
+    ) -> Option<PathBuf> {
+        let mut iter = urls.iter();
+        let mut i = 0;
+        loop {
+            let url = match iter.next() {
+                Some(url) => {
+                    let u = Url::parse(url).unwrap();
+                    let host = u.host_str().unwrap();
+                    if is_pcdn(host) {
+                        continue;
+                    }
+
+                    info!("CDN: {}", host);
+                    url
+                }
+                None => {
+                    error!("{} 所有{ty}下载尝试失败", self.prefix);
+                    let tip = format!("{} 所有{ty}下载尝试失败，请重试", self.prefix);
+                    let _ = self.reply(&tip).await;
+                    return None;
+                }
+            };
+
+            let tip = format!(
+                "{} 下载{ty}中{}...",
+                self.prefix,
+                if i == 0 {
+                    String::new()
+                } else {
+                    format!(" (重试 {i})")
+                }
+            );
+            info!("{tip}");
+            self.bar.set_style(ProgressStyle::Size);
+            self.bar.set_prefix(&tip);
+
+            match stream_download_with_callback(
+                &self.wreq_client,
+                url,
+                &file_name,
+                &self.headers,
+                |downloaded, total| {
+                    self.bar.update(downloaded, total);
+                },
+            )
+            .await
+            {
+                Ok(path) => break Some(path),
+                Err(e) => {
+                    warn!("{} i={i} {ty}下载失败: {e}", self.prefix);
+                }
+            }
+
+            i += 1;
+        }
+    }
+
+    async fn send_pic(&self, pic: &str, key: &str) {
+        let name = format!("{key}_pic.jpg");
+        let path = match stream_download(&self.wreq_client, &pic, &name, &self.headers).await {
+            Ok(path) => path,
+            Err(e) => {
+                error!("{} 封面下载失败: {e}", self.prefix);
+                return;
+            }
+        };
+
+        let Ok(uploaded) = self.client.upload_file(path).await else {
+            error!("{} 上传封面失败", self.prefix);
+            return;
+        };
+
+        let _ = self.reply(InputMessage::new().photo(uploaded)).await;
+    }
 }
 
 struct Video<'a> {
