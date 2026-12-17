@@ -18,9 +18,10 @@ use jb_core::bili::is_pcdn;
 use jb_core::bili::types::{self, BiliId};
 use jbot_core::curl::{get_client, stream_download, stream_download_with_callback};
 use jbot_core::database as db;
+use jbot_core::ffmpeg;
+use jbot_core::id;
 use jbot_core::progress::{Progress, ProgressStyle};
 use jbot_core::utils::upload_file_with_progress;
-use jbot_core::{FFmpeg, id};
 use regex::regex;
 use tokio::fs;
 use tokio::sync::{Mutex, oneshot};
@@ -128,35 +129,26 @@ async fn handler(client: Client, message: Arc<Message>) {
     if let Some(caps) = re.captures(&text) {
         let (_, [id]) = caps.extract();
         info!("input: {id}");
-        let bili_id = if id.starts_with('a') {
-            let id = id.strip_prefix("av").unwrap();
-            BiliId::AV(id.parse().unwrap())
+        let bili_id = if let Some(aid) = id.strip_prefix("av") {
+            BiliId::from_aid(aid.parse().unwrap())
         } else {
-            BiliId::BV(id.to_string())
+            BiliId::from_bvid(id)
         };
 
         matched = true;
-        let Some((aid, bvid)) = bili_id.to_raw() else {
+        let Some(bili_id) = bili_id else {
             let _ = message.reply("avid/bvid 解析错误").await;
             return;
         };
 
-        let sender = match BiliSender::create(
-            client.clone(),
-            peer_ref,
-            Some(msg_id),
-            aid,
-            &bvid,
-            None,
-        )
-        .await
-        {
-            Ok(sender) => sender,
-            Err(e) => {
-                error!("发送bili失败: {e:?}");
-                return;
-            }
-        };
+        let sender =
+            match BiliSender::create(client.clone(), peer_ref, Some(msg_id), bili_id, None).await {
+                Ok(sender) => sender,
+                Err(e) => {
+                    error!("发送bili失败: {e:?}");
+                    return;
+                }
+            };
         sender.run().await;
     }
 
@@ -184,8 +176,7 @@ async fn callback_handler(client: Client, update: Update, _session: Arc<SqliteSe
             };
 
             if let Some((aid, p)) = GetBiliPageButton::from_data(data) {
-                let bili_id = BiliId::AV(aid);
-                let Some((aid, bvid)) = bili_id.to_raw() else {
+                let Some(bili_id) = BiliId::from_aid(aid) else {
                     error!(?aid, "aid 解析错误");
                     let _ = callback.answer().alert("aid 解析错误").send().await;
                     return;
@@ -193,7 +184,7 @@ async fn callback_handler(client: Client, update: Update, _session: Arc<SqliteSe
                 let _ = callback.answer().send().await;
 
                 let sender =
-                    match BiliSender::create(client.clone(), peer_ref, msg_id, aid, &bvid, Some(p))
+                    match BiliSender::create(client.clone(), peer_ref, msg_id, bili_id, Some(p))
                         .await
                     {
                         Ok(sender) => sender,
@@ -213,8 +204,7 @@ struct BiliSender {
     client: Client,
     peer_ref: PeerRef,
     reply_to: Option<i32>,
-    aid: u64,
-    bvid: String,
+    bili_id: BiliId,
     p: Option<u16>,
     prefix: String,
     msg: String,
@@ -228,14 +218,14 @@ impl BiliSender {
         client: Client,
         peer_ref: PeerRef,
         reply_to: Option<i32>,
-        aid: u64,
-        bvid: &str,
+        bili_id: BiliId,
         p: Option<u16>,
     ) -> anyhow::Result<Self> {
-        info!(aid, bvid, ?p, "BiliSender::create");
+        info!(bvid = bili_id.bvid(), ?p, "BiliSender::create");
 
         let prefix = format!(
-            "[{bvid}{}]",
+            "[{}{}]",
+            bili_id.bvid(),
             if let Some(some_p) = p {
                 format!(" P{}", some_p)
             } else {
@@ -252,15 +242,14 @@ impl BiliSender {
             .await?;
         let bar = Progress::builder(mid).build();
         let wreq_client = get_client().redirect(Policy::limited(1)).build()?;
-        let referer = format!("https://www.bilibili.com/video/{}/", bvid);
+        let referer = format!("https://www.bilibili.com/video/{}/", bili_id.bvid());
         let headers = vec![("referer", referer)];
 
         Ok(Self {
             client,
             peer_ref,
             reply_to,
-            aid,
-            bvid: bvid.to_string(),
+            bili_id,
             p,
             prefix,
             msg: String::new(),
@@ -285,7 +274,7 @@ impl BiliSender {
     }
 
     pub async fn run(mut self) {
-        let info = match get_bili(&self.wreq_client, self.aid, &self.bvid).await {
+        let info = match get_bili(&self.wreq_client, self.bili_id.clone()).await {
             Ok(info) => info,
             Err(e) => {
                 error!("获取 bili 失败: {e}");
@@ -304,7 +293,7 @@ impl BiliSender {
         }
         let Some(p) = self.p else {
             let buttons: Vec<Button> = (1..=len)
-                .map(|p| GetBiliPageButton::new(self.aid, p))
+                .map(|p| GetBiliPageButton::new(self.bili_id.aid(), p))
                 .collect();
             let buttons = group_buttons(buttons);
             let reply_markup = ReplyMarkup::from_buttons(&buttons);
@@ -331,7 +320,7 @@ impl BiliSender {
 
         self.send_video(&page, &pic).await;
 
-        let key = format!("{}_{}", self.bvid, page.cid);
+        let key = format!("{}_{}", self.bili_id.bvid(), page.cid);
         self.send_pic(&pic, &key).await;
 
         if let Ok(mid) = self.bar.finish().await {
@@ -341,7 +330,7 @@ impl BiliSender {
 
     async fn send_video(&self, page: &types::Page, pic: &str) {
         let cid = page.cid;
-        let key = format!("{}_{}", self.bvid, cid);
+        let key = format!("{}_{}", self.bili_id.bvid(), cid);
 
         let input_media: Option<tl::enums::InputMedia> =
             if let Some(media) = db::get_media(&key).await.unwrap() {
@@ -386,7 +375,7 @@ impl BiliSender {
         let h: i32 = page.dimension.height.into();
         let first_frame = page.first_frame.as_deref().unwrap_or(pic);
 
-        let playurl = match get_playurl(&self.wreq_client, self.aid, &self.bvid, cid, None).await {
+        let playurl = match get_playurl(&self.wreq_client, self.bili_id.clone(), cid, None).await {
             Ok(p) => p,
             Err(e) => {
                 error!("{} 获取视频流失败: {e}", self.prefix);
@@ -489,7 +478,7 @@ impl BiliSender {
                 self.bar.set_style(ProgressStyle::Time);
                 self.bar.set_prefix(&tip);
 
-                match merge_media(audio_path, video_path, &name, |current, total| {
+                match merge_media(&audio_path, &video_path, &name, |current, total| {
                     self.bar.update(current, total);
                 })
                 .await
@@ -623,11 +612,11 @@ struct Audio<'a> {
 }
 
 pub async fn merge_media<F>(
-    audio_path: PathBuf,
-    video_path: PathBuf,
+    audio_path: &Path,
+    video_path: &Path,
     name: &str,
     progress_callback: F,
-) -> anyhow::Result<PathBuf>
+) -> Result<PathBuf, ffmpeg::FFmpegError>
 where
     F: Fn(usize, Option<usize>),
 {
@@ -641,7 +630,7 @@ where
         return Ok(path);
     }
 
-    let (status, stderr) = FFmpeg::new()
+    ffmpeg::FFmpeg::new()
         .arg("-i")
         .arg(audio_path)
         .arg("-i")
@@ -650,11 +639,6 @@ where
         .arg(&path)
         .run_with_progress(progress_callback)
         .await?;
-
-    if !status.success() {
-        error!("合并媒体失败 ({:?}): {stderr}", status.code());
-        return Err(anyhow::anyhow!("convert failed"));
-    }
 
     Ok(path)
 }

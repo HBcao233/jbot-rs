@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use jb_core::bili::types::{BiliError, BiliInfo, Page, PlayurlInfo};
+use jb_core::bili::types::{BiliError, BiliId, BiliInfo, Page, PlayurlInfo};
 use jb_core::bili::{fetch_bili_info, fetch_playurl, parse_desc};
 use jbot_core::cache_dir;
 use jbot_core::utils::safe_truncate;
@@ -8,7 +8,7 @@ use tokio::fs;
 use tracing::error;
 use wreq::Client;
 
-pub async fn get_bili(client: &Client, aid: u64, bvid: &str) -> Result<BiliInfo, BiliError> {
+pub async fn get_bili(client: &Client, bili_id: BiliId) -> Result<BiliInfo, BiliError> {
     let cache_dir = cache_dir().join("bilis");
     if let Err(e) = fs::create_dir_all(&cache_dir).await {
         error!("缓存文件夹创建失败: {e:?}");
@@ -20,7 +20,7 @@ pub async fn get_bili(client: &Client, aid: u64, bvid: &str) -> Result<BiliInfo,
         cookies.push(("SESSDATA", s.to_string()));
     }
 
-    fetch_bili_info(client, aid, bvid, &cookies, &cache_dir).await
+    fetch_bili_info(client, bili_id, &cookies, &cache_dir).await
 }
 
 pub fn parse_msg(info: BiliInfo, p: u16) -> Result<(String, Page, String), ()> {
@@ -70,8 +70,7 @@ pub fn parse_msg(info: BiliInfo, p: u16) -> Result<(String, Page, String), ()> {
 
 pub async fn get_playurl(
     client: &Client,
-    aid: u64,
-    bvid: &str,
+    bili_id: BiliId,
     cid: i64,
     grisk_id: Option<&str>,
 ) -> Result<PlayurlInfo, BiliError> {
@@ -85,5 +84,5 @@ pub async fn get_playurl(
         cookies.push(("SESSDATA", s.to_string()));
     }
 
-    fetch_playurl(client, aid, bvid, cid, grisk_id, &cookies, &cache_dir).await
+    fetch_playurl(client, bili_id, cid, grisk_id, &cookies, &cache_dir).await
 }
