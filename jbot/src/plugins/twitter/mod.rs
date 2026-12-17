@@ -12,7 +12,9 @@ use std::time::Duration;
 use anyhow::Context;
 use grammers_client::Client;
 use grammers_client::media::{InputMedia, InputVideo, Uploaded};
-use grammers_client::message::{Button, InputMessage, Message, ReplyMarkup};
+use grammers_client::message::{InputMessage, Message, ReplyMarkup};
+#[cfg(feature = "spoiler")]
+use grammers_client::message::Button;
 use grammers_client::update::{CallbackQuery, Update};
 use grammers_session::storages::SqliteSession;
 use grammers_session::types::{PeerKind, PeerRef};
@@ -272,7 +274,13 @@ async fn handle_switch_brief(
     }
 }
 
-fn complete_buttons(tid: u64, spoiler: bool, brief: bool, message_ids: &[i32]) -> ReplyMarkup {
+
+fn complete_buttons(
+    tid: u64,
+    #[allow(unused_variables)] spoiler: bool,
+    brief: bool,
+    message_ids: &[i32],
+) -> ReplyMarkup {
     ReplyMarkup::from_buttons_row(&[
         #[cfg(feature = "spoiler")]
         SwitchSpoilerButton::new(true, spoiler, message_ids),
@@ -635,7 +643,11 @@ impl<'a> Media<'a> {
                         Duration::from_millis(millis.into())
                     } else {
                         match ffmpeg::get_duration(&path).await {
-                            Ok(duration) => duration,
+                            Ok(Some(duration)) => duration,
+                            Ok(None) => {
+                                warn!("获取视频 ({}) 时长失败", path.display());
+                                Duration::ZERO
+                            }
                             Err(e) => {
                                 warn!("获取视频 ({}) 时长失败: {e}", path.display());
                                 Duration::ZERO

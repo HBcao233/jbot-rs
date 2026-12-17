@@ -1,15 +1,15 @@
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::io;
-use std::process::{ExitStatus, Output, Stdio};
+use std::path::Path;
+use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
-pub async fn get_duration(
-    input: impl AsRef<OsStr>,
-) -> Result<Duration, Box<dyn std::error::Error>> {
-    let output: Output = Command::new("ffprobe")
+pub async fn get_duration(input: &Path) -> Result<Option<Duration>, FFprobeError> {
+    let stdout = FFprobe::new()
         .args([
             "-v",
             "error",
@@ -19,25 +19,190 @@ pub async fn get_duration(
             "default=noprint_wrappers=1:nokey=1",
         ])
         .arg(input)
-        .output()
+        .run()
         .await?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let Some(status_code) = output.status.code() else {
-            return Err("get status failed".into());
-        };
-        return Err(format!("ffprobe failed ({}): {}", status_code, stderr.trim(),).into());
+    Ok(stdout.parse().ok().map(Duration::from_secs_f64))
+}
+
+pub async fn get_dimension(input: &Path) -> Result<Option<(u32, u32)>, FFprobeError> {
+    let stdout = FFprobe::new()
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(input)
+        .run()
+        .await?;
+
+    Ok(stdout
+        .split_once(',')
+        .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))))
+}
+
+pub async fn resize_within(
+    input: &Path,
+    output: &Path,
+    limit: u32,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    let Some((width, height)) = get_dimension(input).await? else {
+        return Err("get dimension failed".into());
+    };
+
+    if width <= limit && height <= limit {
+        return Ok(false);
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let duration_str = stdout.trim();
-    if duration_str.is_empty() {
-        return Err("未能获取到时长信息，ffprobe 输出为空".into());
+    let scale = if width > height {
+        format!("scale={}:-1", limit)
+    } else {
+        format!("scale=-1:{}", limit)
+    };
+
+    FFmpeg::new()
+        .arg("-i")
+        .arg(input)
+        .arg("-vf")
+        .arg(scale)
+        .arg("-y")
+        .arg(output)
+        .run()
+        .await?;
+
+    Ok(true)
+}
+
+enum ErrorKind {
+    FFmpeg,
+    FFprobe,
+}
+
+impl ErrorKind {
+    const fn new(n: u8) -> Self {
+        match n {
+            0 => Self::FFmpeg,
+            1 => Self::FFprobe,
+            _ => unreachable!(),
+        }
     }
 
-    let duration: f64 = duration_str.parse()?;
-    Ok(Duration::from_secs_f64(duration))
+    const fn as_u8(&self) -> u8 {
+        match self {
+            Self::FFmpeg => 0,
+            Self::FFprobe => 1,
+        }
+    }
+}
+
+impl fmt::Display for ErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> Result<(), fmt::Error> {
+        match self {
+            Self::FFmpeg => write!(f, "ffmpeg"),
+            Self::FFprobe => write!(f, "ffprobe"),
+        }
+    }
+}
+
+pub type FFmpegError = Error<{ ErrorKind::FFmpeg.as_u8() }>;
+pub type FFprobeError = Error<{ ErrorKind::FFprobe.as_u8() }>;
+
+#[derive(Debug)]
+pub enum Error<const T: u8> {
+    Io(io::Error),
+    ProcessExitedUnexpected,
+    Failed { code: i32, stderr: String },
+}
+
+impl<const T: u8> std::error::Error for Error<T> {}
+
+impl<const T: u8> fmt::Display for Error<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> Result<(), fmt::Error> {
+        match self {
+            Self::Io(error) => write!(f, "io error: {error}"),
+            Self::ProcessExitedUnexpected => {
+                write!(f, "{} process exited unexpected", ErrorKind::new(T))
+            }
+            Self::Failed { code, stderr } => write!(
+                f,
+                "{} process exit with code {code}: {stderr}",
+                ErrorKind::new(T)
+            ),
+        }
+    }
+}
+
+impl<const T: u8> From<io::Error> for Error<T> {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+pub struct FFprobe {
+    bin: OsString,
+    args: Vec<OsString>,
+}
+
+impl FFprobe {
+    pub fn new() -> Self {
+        Self {
+            bin: OsString::from("ffprobe"),
+            args: Vec::new(),
+        }
+    }
+
+    /// Sets ffprobe bin path, defaults `ffprobe`.
+    ///
+    /// See [`Command::new`].
+    pub fn binary(mut self, bin: impl AsRef<OsStr>) -> Self {
+        self.bin = bin.as_ref().to_os_string();
+        self
+    }
+
+    /// Adds an argument to pass to the program.
+    ///
+    /// See [`Command::arg`].
+    pub fn arg(mut self, arg: impl AsRef<OsStr>) -> Self {
+        self.args.push(arg.as_ref().to_os_string());
+        self
+    }
+
+    /// Adds multiple arguments to pass to the program.
+    ///
+    /// See [`Command::args`].
+    pub fn args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        for a in args {
+            self.args.push(a.as_ref().to_os_string());
+        }
+        self
+    }
+
+    pub async fn run(self) -> Result<String, FFprobeError> {
+        let output: Output = Command::new(self.bin).args(self.args).output().await?;
+
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if let Some(code) = output.status.code() {
+                Err(FFprobeError::Failed {
+                    code,
+                    stderr: stderr.trim().to_string(),
+                })
+            } else {
+                Err(FFprobeError::ProcessExitedUnexpected)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -54,19 +219,25 @@ impl FFmpeg {
         }
     }
 
-    /// 自定义 ffmpeg 二进制路径（默认：`ffmpeg`）
+    /// Custom ffmpeg bin path, defaults `ffmpeg`.
+    ///
+    /// See [`Command::new`].
     pub fn binary(mut self, bin: impl AsRef<OsStr>) -> Self {
         self.bin = bin.as_ref().to_os_string();
         self
     }
 
-    /// 添加单个参数
+    /// Adds an argument to pass to the program.
+    ///
+    /// See [`Command::arg`].
     pub fn arg(mut self, arg: impl AsRef<OsStr>) -> Self {
         self.args.push(arg.as_ref().to_os_string());
         self
     }
 
-    /// 批量添加参数（保留顺序）
+    /// Adds multiple arguments to pass to the program.
+    ///
+    /// See [`Command::args`].
     pub fn args<I, S>(mut self, args: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -96,13 +267,13 @@ impl FFmpeg {
     }
 
     /// 执行 FFmpeg（不跟踪进度）
-    pub async fn run(self) -> io::Result<(ExitStatus, String)> {
+    pub async fn run(self) -> Result<(), FFmpegError> {
         self.run_with_progress(|_current_ms, _total_ms| {}).await
     }
 
     /// 执行 FFmpeg，并通过回调报告进度 `(current_ms, total_ms)`
     /// `total_ms`：总时长（毫秒），无法获取时为 `None`
-    pub async fn run_with_progress<F>(self, callback: F) -> io::Result<(ExitStatus, String)>
+    pub async fn run_with_progress<F>(self, callback: F) -> Result<(), FFmpegError>
     where
         F: Fn(usize, Option<usize>),
     {
@@ -148,7 +319,17 @@ impl FFmpeg {
         }
 
         let status = child.wait().await?;
-        Ok((status, stderr_buf))
+        if status.success() {
+            Ok(())
+        } else {
+            match status.code() {
+                Some(code) => Err(Error::Failed {
+                    code,
+                    stderr: stderr_buf,
+                }),
+                None => Err(Error::ProcessExitedUnexpected),
+            }
+        }
     }
 }
 

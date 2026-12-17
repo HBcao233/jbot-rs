@@ -11,10 +11,11 @@ use grammers_client::media::InputMedia;
 use grammers_client::message::{InputMessage, Message};
 use grammers_session::types::{PeerKind, PeerRef};
 use grammers_tl_types as tl;
-use jb_core::pixiv::types::{ImageResolution, Manga, UgoiraMeta};
+use jb_core::pixiv::types::{Manga, UgoiraMeta};
+use jbot_core::cache_dir;
 use jbot_core::curl::{get_client, stream_download};
 use jbot_core::database as db;
-use jbot_core::{FFmpeg, cache_dir};
+use jbot_core::ffmpeg;
 use regex::regex;
 use tokio::{fs, io};
 use tracing::{error, info, warn};
@@ -191,7 +192,7 @@ async fn send_pixiv(
             let duration = duration as f64 / 1000.0;
 
             let target = pixiv_cache_dir.join(format!("{pid}_ugoira.mp4"));
-            match FFmpeg::new()
+            match ffmpeg::FFmpeg::new()
                 .arg("-f")
                 .arg("concat")
                 .arg("-safe")
@@ -211,13 +212,7 @@ async fn send_pixiv(
                 .run()
                 .await
             {
-                Ok((status, stderr)) => {
-                    if !status.success() {
-                        error!("合成动图失败: {stderr}");
-                        mid.edit(format!("{prefix} 合成动图失败")).await?;
-                        return Ok(());
-                    }
-                }
+                Ok(()) => {}
                 Err(e) => {
                     error!("合成动图失败: {e}");
                     mid.edit(format!("{prefix} 合成动图失败")).await?;
@@ -361,43 +356,15 @@ async fn send_pixiv(
                 }
             };
 
-            let path = match info.illust_details.illust_images.get(index) {
-                Some(ImageResolution {
-                    illust_image_width,
-                    illust_image_height,
-                }) if *illust_image_width > 2560 || *illust_image_height > 2560 => {
-                    let resize_path = cache_dir().join(format!("{key}_resize.{ext}"));
-                    let scale = if illust_image_width > illust_image_height {
-                        "scale=2560:-1"
-                    } else {
-                        "scale=-1:2560"
-                    };
-                    match FFmpeg::new()
-                        .arg("-i")
-                        .arg(path)
-                        .arg("-vf")
-                        .arg(scale)
-                        .arg("-y")
-                        .arg(&resize_path)
-                        .run()
-                        .await
-                    {
-                        Ok((status, stderr)) => {
-                            if !status.success() {
-                                error!("缩放图片失败: {stderr}");
-                                mid.edit(format!("{prefix} 缩放图片失败")).await?;
-                                return Ok(());
-                            }
-                        }
-                        Err(e) => {
-                            error!("缩放图片失败: {e}");
-                            mid.edit(format!("{prefix} 缩放图片失败")).await?;
-                            return Ok(());
-                        }
-                    };
-                    resize_path
+            let resize_path = cache_dir().join(format!("{key}_resize.{ext}"));
+            let path = match ffmpeg::resize_within(&path, &resize_path, 2560).await {
+                Ok(true) => resize_path,
+                Ok(false) => path,
+                Err(e) => {
+                    error!("缩放图片失败: {e}");
+                    mid.edit(format!("{prefix} 缩放图片失败")).await?;
+                    return Ok(());
                 }
-                _ => path,
             };
 
             let _ = mid

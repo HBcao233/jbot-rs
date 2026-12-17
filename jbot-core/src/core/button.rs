@@ -56,7 +56,7 @@ pub fn check_button_id_collisions() {
     use std::collections::HashMap;
 
     let mut map = HashMap::new();
-    
+
     println!("id records count: {}", ID_RECORDS.len());
     for record in ID_RECORDS {
         if let Some(existing_record) = map.insert(record.hash, record) {
