@@ -42,10 +42,12 @@ pub async fn get_dimension(input: &Path) -> Result<Option<(u32, u32)>, FFprobeEr
         .await?;
 
     Ok(stdout
+        .trim()
         .split_once(',')
         .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))))
 }
 
+/// Resize if the dimension of `input` big than `limit`, returns whether it was resized.
 pub async fn resize_within(
     input: &Path,
     output: &Path,

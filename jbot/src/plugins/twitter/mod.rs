@@ -12,9 +12,9 @@ use std::time::Duration;
 use anyhow::Context;
 use grammers_client::Client;
 use grammers_client::media::{InputMedia, InputVideo, Uploaded};
-use grammers_client::message::{InputMessage, Message, ReplyMarkup};
 #[cfg(feature = "spoiler")]
 use grammers_client::message::Button;
+use grammers_client::message::{InputMessage, Message, ReplyMarkup};
 use grammers_client::update::{CallbackQuery, Update};
 use grammers_session::storages::SqliteSession;
 use grammers_session::types::{PeerKind, PeerRef};
@@ -273,7 +273,6 @@ async fn handle_switch_brief(
             .await;
     }
 }
-
 
 fn complete_buttons(
     tid: u64,

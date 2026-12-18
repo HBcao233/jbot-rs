@@ -11,7 +11,7 @@ use grammers_client::media::InputMedia;
 use grammers_client::message::{InputMessage, Message};
 use grammers_session::types::{PeerKind, PeerRef};
 use grammers_tl_types as tl;
-use jb_core::pixiv::types::{Manga, UgoiraMeta};
+use jb_core::pixiv::types::{self, Manga, UgoiraMeta};
 use jbot_core::cache_dir;
 use jbot_core::curl::{get_client, stream_download};
 use jbot_core::database as db;
@@ -356,14 +356,26 @@ async fn send_pixiv(
                 }
             };
 
-            let resize_path = cache_dir().join(format!("{key}_resize.{ext}"));
-            let path = match ffmpeg::resize_within(&path, &resize_path, 2560).await {
-                Ok(true) => resize_path,
-                Ok(false) => path,
-                Err(e) => {
-                    error!("缩放图片失败: {e}");
-                    mid.edit(format!("{prefix} 缩放图片失败")).await?;
-                    return Ok(());
+            let skip_try_resize = match info.illust_details.illust_images.get(index) {
+                Some(types::ImageResolution {
+                    illust_image_width,
+                    illust_image_height,
+                }) if *illust_image_width <= 2560 && *illust_image_height <= 2560 => true,
+                _ => false,
+            };
+
+            let path = if skip_try_resize {
+                path
+            } else {
+                let resize_path = cache_dir().join(format!("{key}_resize.{ext}"));
+                match ffmpeg::resize_within(&path, &resize_path, 2560).await {
+                    Ok(true) => resize_path,
+                    Ok(false) => path,
+                    Err(e) => {
+                        error!("缩放图片失败: {e}");
+                        mid.edit(format!("{prefix} 缩放图片失败")).await?;
+                        return Ok(());
+                    }
                 }
             };
 
