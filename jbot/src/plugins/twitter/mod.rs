@@ -12,8 +12,6 @@ use std::time::Duration;
 use anyhow::Context;
 use grammers_client::Client;
 use grammers_client::media::{InputMedia, InputVideo, Uploaded};
-#[cfg(feature = "spoiler")]
-use grammers_client::message::Button;
 use grammers_client::message::{InputMessage, Message, ReplyMarkup};
 use grammers_client::update::{CallbackQuery, Update};
 use grammers_session::storages::SqliteSession;
@@ -241,32 +239,22 @@ async fn handle_switch_brief(
     if let tl::enums::Update::BotCallbackQuery(update) = &callback.raw
         && let Ok(messages) = client.get_messages_by_id(peer_ref, &[update.msg_id]).await
         && let Some(message) = messages.first().unwrap()
-        && let Some(reply_markup) = message.reply_markup()
-        && let tl::enums::ReplyMarkup::ReplyInlineMarkup(inline) = reply_markup
+        && let Some(mut reply_markup) = message.reply_markup()
+        && let tl::enums::ReplyMarkup::ReplyInlineMarkup(inline) = &mut reply_markup
     {
-        let rows: Vec<Vec<Button>> = inline
-            .rows
-            .into_iter()
-            .map(|row| {
-                let tl::enums::KeyboardInlineButtonRow::Row(row) = row;
-                row.buttons
-                    .into_iter()
-                    .map(|button| {
-                        if let tl::enums::KeyboardInlineButton::Button(btn) = &button
-                            && let tl::enums::InlineButtonType::Callback(callback) = &btn.r#type
-                            && callback.data.starts_with(&SwitchBriefButton::ID)
-                        {
-                            SwitchBriefButton::new(tid, !brief, msg_id)
-                        } else {
-                            Button { raw: button }
-                        }
-                    })
-                    .collect()
-            })
-            .collect();
+        for row in inline.rows.iter_mut() {
+            let tl::enums::KeyboardInlineButtonRow::Row(row) = row;
+            for button in row.buttons.iter_mut() {
+                if let tl::enums::KeyboardInlineButton::Button(btn) = &button
+                    && let tl::enums::InlineButtonType::Callback(callback) = &btn.r#type
+                    && callback.data.starts_with(&SwitchBriefButton::ID)
+                {
+                    *button = SwitchBriefButton::new(tid, !brief, msg_id).raw;
+                }
+            }
+        }
 
-        let reply_markup = ReplyMarkup::from_buttons(&rows);
-
+        let reply_markup = ReplyMarkup { raw: reply_markup };
         let _ = callback
             .answer()
             .edit(InputMessage::new().reply_markup(reply_markup))
