@@ -70,9 +70,8 @@ async fn handler(client: Client, message: Arc<Message>) {
         .and_then(|x| x)
         .unwrap_or_else(|| peer_id.to_ambient_ref());
 
-    let re =
-        regex!(r"(?:(?:https?://)?bilibili\.com/video/)?(av\d{2,16}|(?:BV|bv)[0-9a-zA-Z]{8,12})");
-    let b23_re = regex!(r"(?:https?://)?(?:b23\.tv|bili2233\.cn)\\?/([0-9a-zA-Z]{7,7})");
+    let re = regex!(r"(?:bilibili\.com/video/)?(av\d{2,16}|(?:BV|bv)[0-9a-zA-Z]{8,12})");
+    let b23_re = regex!(r"(?:b23\.tv|bili2233\.cn)\\?/([0-9a-zA-Z]{7,7})");
 
     let msg_id = message.id();
     let mut text = message.text().to_string();

@@ -68,6 +68,15 @@ pixiv = [
     "dep:regex",
 ]
 
+misskey = [
+    "core_curl",
+    "dep:jb-core",
+    "dep:regex",
+    "dep:thiserror",
+    "dep:serde",
+    "dep:serde_json",
+]
+
 all = [
     "roll",
     "merge",
@@ -80,6 +89,7 @@ all = [
     "youtube",
     "soutu",
     "pixiv",
+    "misskey",
 ]
 
 [dependencies]

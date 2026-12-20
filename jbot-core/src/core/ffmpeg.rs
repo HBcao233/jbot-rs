@@ -22,7 +22,7 @@ pub async fn get_duration(input: &Path) -> Result<Option<Duration>, FFprobeError
         .run()
         .await?;
 
-    Ok(stdout.parse().ok().map(Duration::from_secs_f64))
+    Ok(stdout.trim().parse().ok().map(Duration::from_secs_f64))
 }
 
 pub async fn get_dimension(input: &Path) -> Result<Option<(u32, u32)>, FFprobeError> {
@@ -150,6 +150,12 @@ pub struct FFprobe {
     args: Vec<OsString>,
 }
 
+impl Default for FFprobe {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl FFprobe {
     pub fn new() -> Self {
         Self {
@@ -207,10 +213,16 @@ impl FFprobe {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct FFmpeg {
     bin: OsString,
     args: Vec<OsString>,
+}
+
+impl Default for FFmpeg {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl FFmpeg {

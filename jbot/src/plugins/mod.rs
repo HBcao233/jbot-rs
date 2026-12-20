@@ -35,3 +35,6 @@ pub mod soutu;
 
 #[cfg(feature = "pixiv")]
 mod pixiv;
+
+#[cfg(feature = "misskey")]
+mod misskey;

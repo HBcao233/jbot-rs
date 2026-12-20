@@ -43,7 +43,7 @@ macro_rules! id {
 /// The test must be runned at the crate which used the [`id`] macro,
 /// please add this code to your main.rs:
 ///
-/// ```
+/// ```ignore
 /// #[cfg(test)]
 /// mod tests {
 ///     #[test]
@@ -59,20 +59,20 @@ pub fn check_button_id_collisions() {
 
     println!("id records count: {}", ID_RECORDS.len());
     for record in ID_RECORDS {
-        if let Some(existing_record) = map.insert(record.hash, record) {
-            if existing_record.text != record.text {
-                panic!(
-                    "Found ids with same hash:\n\
-                    id1: \"{}\" in {}:{}\n\
-                    id2: \"{}\" in {}:{}",
-                    record.text,
-                    record.file,
-                    record.line,
-                    existing_record.text,
-                    existing_record.file,
-                    existing_record.line,
-                );
-            }
+        if let Some(existing_record) = map.insert(record.hash, record)
+            && existing_record.text != record.text
+        {
+            panic!(
+                "Found ids with same hash:\n\
+                id1: \"{}\" in {}:{}\n\
+                id2: \"{}\" in {}:{}",
+                record.text,
+                record.file,
+                record.line,
+                existing_record.text,
+                existing_record.file,
+                existing_record.line,
+            );
         }
     }
 }

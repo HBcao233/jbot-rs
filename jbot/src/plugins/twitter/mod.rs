@@ -69,10 +69,9 @@ async fn new_message_handler(client: Client, message: Arc<Message>) {
     let msg_id = message.id();
     let text = message.text();
     let mut matched = false;
-    for (_, [tid]) in
-        regex!(r"(?:https?://)?[a-z]*?(?:twitter|x)\.com/[a-zA-Z0-9_]+/status/(\d{13,20})")
-            .captures_iter(text)
-            .map(|c| c.extract())
+    for (_, [tid]) in regex!(r"(?:twitter|x|Twitter|X)\.com/[a-zA-Z0-9_]+/status/(\d{13,20})")
+        .captures_iter(text)
+        .map(|c| c.extract())
     {
         matched = true;
 
