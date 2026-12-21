@@ -195,7 +195,7 @@ impl MisskeySender {
                 let thumb_url = &file.thumbnail_url;
                 let mime_type = &file.r#type;
 
-                let media = Media::new(&key, url, thumb_url, mime_type);
+                let media = Media::new(&key, url, Some(thumb_url), mime_type);
                 if media.is_none() {
                     warn!(?file, "Media::new got none");
                 }

@@ -93,8 +93,8 @@ all = [
 ]
 
 [dependencies]
-jbot-core = { path = "../jbot-core" }
-jb-core = { path = "../../jb-rs/jb-core", version = "0.3.0", optional = true }
+jbot-core = { workspace = true }
+jb-core = { workspace = true, optional = true }
 
 grammers-client.workspace = true
 grammers-session.workspace = true

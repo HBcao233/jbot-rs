@@ -18,7 +18,7 @@ const BATCH_SIZE: usize = 10;
 
 enum MediaKind {
     Photo,
-    Video { thumb_url: String },
+    Video { thumb_url: Option<String> },
 }
 
 pub struct Media {
@@ -29,50 +29,60 @@ pub struct Media {
 }
 
 impl Media {
-    pub fn new(key: &str, url: &str, thumb_url: &str, mime_type: &str) -> Option<Self> {
-        let key = key.to_string();
-        let url = url.to_string();
-        let thumb_url = thumb_url.to_string();
-
+    pub fn new(key: &str, url: &str, thumb_url: Option<&str>, mime_type: &str) -> Option<Self> {
         Some(match mime_type {
-            "image/jpeg" => Self {
-                key,
-                url,
-                ext: "jpg",
-                kind: MediaKind::Photo,
-            },
+            "image/jpeg" => Self::jpg(key, url),
             "image/png" => Self {
-                key,
-                url,
+                key: key.to_string(),
+                url: url.to_string(),
                 ext: "png",
                 kind: MediaKind::Photo,
             },
             "image/webp" => Self {
-                key,
-                url,
+                key: key.to_string(),
+                url: url.to_string(),
                 ext: "webp",
                 kind: MediaKind::Photo,
             },
             "image/gif" => Self {
-                key,
-                url,
+                key: key.to_string(),
+                url: url.to_string(),
                 ext: "gif",
-                kind: MediaKind::Video { thumb_url },
+                kind: MediaKind::Video {
+                    thumb_url: thumb_url.map(|url| url.to_string()),
+                },
             },
-            "video/mp4" => Self {
-                key,
-                url,
-                ext: "mp4",
-                kind: MediaKind::Video { thumb_url },
-            },
+            "video/mp4" => Self::mp4(key, url, thumb_url),
             "video/webm" => Self {
-                key,
-                url,
+                key: key.to_string(),
+                url: url.to_string(),
                 ext: "webm",
-                kind: MediaKind::Video { thumb_url },
+                kind: MediaKind::Video {
+                    thumb_url: thumb_url.map(|url| url.to_string()),
+                },
             },
             _ => return None,
         })
+    }
+
+    pub fn jpg(key: &str, url: &str) -> Self {
+        Self {
+            key: key.to_string(),
+            url: url.to_string(),
+            ext: "jpg",
+            kind: MediaKind::Photo,
+        }
+    }
+
+    pub fn mp4(key: &str, url: &str, thumb_url: Option<&str>) -> Self {
+        Self {
+            key: key.to_string(),
+            url: url.to_string(),
+            ext: "mp4",
+            kind: MediaKind::Video {
+                thumb_url: thumb_url.map(|url| url.to_string()),
+            },
+        }
     }
 }
 
@@ -101,7 +111,11 @@ impl Sender {
         }
     }
 
-    pub async fn send(&self, files: Vec<Media>, complete_buttons: impl Fn(&[i32]) -> Option<ReplyMarkup>) {
+    pub async fn send(
+        &self,
+        files: Vec<Media>,
+        complete_buttons: impl Fn(&[i32]) -> Option<ReplyMarkup>,
+    ) {
         let mut medias = Vec::with_capacity(4);
         let mut sent_count = 0;
         let count = files.len();
@@ -256,50 +270,11 @@ impl Sender {
         if original {
             InputMedia::new().document(uploaded)
         } else {
+            let key = &media.key;
             match &media.kind {
                 MediaKind::Photo => InputMedia::new().mime_type("image/jpeg").photo(uploaded),
                 MediaKind::Video { thumb_url } => {
-                    let ext = Path::new(thumb_url).extension().unwrap().to_string_lossy();
-                    let thumb_name = format!("{}_thumb.{}", &media.key, ext);
-                    let thumb_path = match stream_download(
-                        &self.wreq_client,
-                        &thumb_url,
-                        &thumb_name,
-                        &[],
-                    )
-                    .await
-                    {
-                        Ok(path) => Some(path),
-                        Err(e) => {
-                            warn!("下载 {thumb_name} 失败: {e}");
-                            None
-                        }
-                    };
-                    let output = path.with_file_name(format!("{}_thumb_jpg.jpg", &media.key));
-                    let thumb_path = if ext == "jpg" {
-                        thumb_path
-                    } else if let Some(path) = thumb_path {
-                        match to_jpg(&path, &output).await {
-                            Ok(()) => Some(output),
-                            Err(e) => {
-                                warn!("{} thumb 转码失败: {e}", self.log_prefix);
-                                None
-                            }
-                        }
-                    } else {
-                        thumb_path
-                    };
-                    let thumb = if let Some(path) = thumb_path {
-                        match self.client.upload_file(path).await {
-                            Ok(uploaded) => Some(uploaded),
-                            Err(e) => {
-                                warn!("上传 {thumb_name} 失败: {e}");
-                                None
-                            }
-                        }
-                    } else {
-                        None
-                    };
+                    let thumb = self.upload_thumb(thumb_url, key).await;
 
                     let duration = match ffmpeg::get_duration(&path).await {
                         Ok(Some(duration)) => duration,
@@ -327,6 +302,43 @@ impl Sender {
                             .size(width as i32, height as i32),
                     )
                 }
+            }
+        }
+    }
+
+    async fn upload_thumb(&self, thumb_url: &Option<String>, key: &str) -> Option<Uploaded> {
+        let Some(url) = thumb_url else {
+            return None;
+        };
+
+        let ext = Path::new(url).extension().unwrap().to_string_lossy();
+        let name = format!("{}_thumb.{}", key, ext);
+        let path = match stream_download(&self.wreq_client, url, &name, &[]).await {
+            Ok(path) => path,
+            Err(e) => {
+                warn!("下载 {name} 失败: {e}");
+                return None;
+            }
+        };
+
+        let output = path.with_file_name(format!("{}_thumb_jpg.jpg", key));
+        let path = if ext == "jpg" {
+            path
+        } else {
+            match to_jpg(&path, &output).await {
+                Ok(()) => output,
+                Err(e) => {
+                    warn!("{} thumb 转码失败: {e}", self.log_prefix);
+                    return None;
+                }
+            }
+        };
+
+        match self.client.upload_file(path).await {
+            Ok(uploaded) => Some(uploaded),
+            Err(e) => {
+                warn!("上传 {name} 失败: {e}");
+                None
             }
         }
     }

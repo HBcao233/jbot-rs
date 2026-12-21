@@ -27,6 +27,7 @@ pub(super) struct AwemeResult {
     pub(super) status_code: i32,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 pub struct Video {
     pub duration: u32,
@@ -36,6 +37,7 @@ pub struct Video {
     pub cover: Addr,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 pub struct Addr {
     pub url_list: Vec<String>,

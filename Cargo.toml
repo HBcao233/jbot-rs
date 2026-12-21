@@ -7,10 +7,13 @@ members = [
 resolver = "2"
 
 [workspace.dependencies]
-grammers-client = { git = "https://codeberg.org/Lonami/grammers.git", rev = "e61cf8585e1e9969ab81eda9fb4725a1500e2d86", default-features = false, features = ["fs", "html"] }
-grammers-session = { git = "https://codeberg.org/Lonami/grammers.git", rev = "e61cf8585e1e9969ab81eda9fb4725a1500e2d86", default-features = false, features = ["sqlite-storage"] }
-grammers-tl-types = { git = "https://codeberg.org/Lonami/grammers.git", rev = "e61cf8585e1e9969ab81eda9fb4725a1500e2d86" }
-grammers-mtproto = { git = "https://codeberg.org/Lonami/grammers.git", rev = "e61cf8585e1e9969ab81eda9fb4725a1500e2d86" }
+jbot-core = { path = "./jbot-core" }
+jb-core = { path = "../jb-rs/jb-core", version = "0.3.0" }
+
+grammers-client = { git = "https://codeberg.org/Lonami/grammers.git", rev = "b2840bdc1db78047a874ea9dab8996b566097bc4", default-features = false, features = ["fs", "html"] }
+grammers-session = { git = "https://codeberg.org/Lonami/grammers.git", rev = "b2840bdc1db78047a874ea9dab8996b566097bc4", default-features = false, features = ["sqlite-storage"] }
+grammers-tl-types = { git = "https://codeberg.org/Lonami/grammers.git", rev = "b2840bdc1db78047a874ea9dab8996b566097bc4" }
+grammers-mtproto = { git = "https://codeberg.org/Lonami/grammers.git", rev = "b2840bdc1db78047a874ea9dab8996b566097bc4" }
 
 linkme = { version = "0.3.37", default-features = false }
 
