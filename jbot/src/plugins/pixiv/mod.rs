@@ -367,7 +367,7 @@ async fn send_pixiv(
             let path = if skip_try_resize {
                 path
             } else {
-                let resize_path = cache_dir().join(format!("{key}_resize.{ext}"));
+                let resize_path = cache_dir().join(format!("{key}_resize.jpg"));
                 match ffmpeg::resize_within(&path, &resize_path, 2560).await {
                     Ok(true) => resize_path,
                     Ok(false) => path,
