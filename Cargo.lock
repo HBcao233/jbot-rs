@@ -668,7 +668,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 [[package]]
 name = "grammers-client"
 version = "0.12.0"
-source = "git+https://codeberg.org/Lonami/grammers.git?rev=24326e69044e08bd66e6eb3175f65903be6d1a10#24326e69044e08bd66e6eb3175f65903be6d1a10"
+source = "git+https://codeberg.org/Lonami/grammers.git?rev=b2840bdc1db78047a874ea9dab8996b566097bc4#b2840bdc1db78047a874ea9dab8996b566097bc4"
 dependencies = [
  "futures-util",
  "grammers-crypto",
@@ -687,7 +687,7 @@ dependencies = [
 [[package]]
 name = "grammers-crypto"
 version = "0.12.0"
-source = "git+https://codeberg.org/Lonami/grammers.git?rev=24326e69044e08bd66e6eb3175f65903be6d1a10#24326e69044e08bd66e6eb3175f65903be6d1a10"
+source = "git+https://codeberg.org/Lonami/grammers.git?rev=b2840bdc1db78047a874ea9dab8996b566097bc4#b2840bdc1db78047a874ea9dab8996b566097bc4"
 dependencies = [
  "aes",
  "ctr",
@@ -704,7 +704,7 @@ dependencies = [
 [[package]]
 name = "grammers-mtproto"
 version = "0.12.0"
-source = "git+https://codeberg.org/Lonami/grammers.git?rev=24326e69044e08bd66e6eb3175f65903be6d1a10#24326e69044e08bd66e6eb3175f65903be6d1a10"
+source = "git+https://codeberg.org/Lonami/grammers.git?rev=b2840bdc1db78047a874ea9dab8996b566097bc4#b2840bdc1db78047a874ea9dab8996b566097bc4"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -719,7 +719,7 @@ dependencies = [
 [[package]]
 name = "grammers-mtsender"
 version = "0.12.0"
-source = "git+https://codeberg.org/Lonami/grammers.git?rev=24326e69044e08bd66e6eb3175f65903be6d1a10#24326e69044e08bd66e6eb3175f65903be6d1a10"
+source = "git+https://codeberg.org/Lonami/grammers.git?rev=b2840bdc1db78047a874ea9dab8996b566097bc4#b2840bdc1db78047a874ea9dab8996b566097bc4"
 dependencies = [
  "bytes",
  "grammers-mtproto",
@@ -734,7 +734,7 @@ dependencies = [
 [[package]]
 name = "grammers-session"
 version = "0.12.0"
-source = "git+https://codeberg.org/Lonami/grammers.git?rev=24326e69044e08bd66e6eb3175f65903be6d1a10#24326e69044e08bd66e6eb3175f65903be6d1a10"
+source = "git+https://codeberg.org/Lonami/grammers.git?rev=b2840bdc1db78047a874ea9dab8996b566097bc4#b2840bdc1db78047a874ea9dab8996b566097bc4"
 dependencies = [
  "grammers-tl-types",
  "libsql",
@@ -745,7 +745,7 @@ dependencies = [
 [[package]]
 name = "grammers-tl-gen"
 version = "0.12.0"
-source = "git+https://codeberg.org/Lonami/grammers.git?rev=24326e69044e08bd66e6eb3175f65903be6d1a10#24326e69044e08bd66e6eb3175f65903be6d1a10"
+source = "git+https://codeberg.org/Lonami/grammers.git?rev=b2840bdc1db78047a874ea9dab8996b566097bc4#b2840bdc1db78047a874ea9dab8996b566097bc4"
 dependencies = [
  "grammers-tl-parser",
 ]
@@ -753,7 +753,7 @@ dependencies = [
 [[package]]
 name = "grammers-tl-parser"
 version = "2.0.0"
-source = "git+https://codeberg.org/Lonami/grammers.git?rev=24326e69044e08bd66e6eb3175f65903be6d1a10#24326e69044e08bd66e6eb3175f65903be6d1a10"
+source = "git+https://codeberg.org/Lonami/grammers.git?rev=b2840bdc1db78047a874ea9dab8996b566097bc4#b2840bdc1db78047a874ea9dab8996b566097bc4"
 dependencies = [
  "crc32fast",
 ]
@@ -761,7 +761,7 @@ dependencies = [
 [[package]]
 name = "grammers-tl-types"
 version = "0.12.0"
-source = "git+https://codeberg.org/Lonami/grammers.git?rev=24326e69044e08bd66e6eb3175f65903be6d1a10#24326e69044e08bd66e6eb3175f65903be6d1a10"
+source = "git+https://codeberg.org/Lonami/grammers.git?rev=b2840bdc1db78047a874ea9dab8996b566097bc4#b2840bdc1db78047a874ea9dab8996b566097bc4"
 dependencies = [
  "grammers-tl-gen",
  "grammers-tl-parser",
@@ -1018,7 +1018,8 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jb-core"
-version = "0.3.0"
+version = "0.3.1"
+source = "git+https://github.com/HBcao233/jb-rs.git?tag=v0.3.1#98b8de1340d5eeb8c8fa71e8a62187bcf34c3ded"
 dependencies = [
  "form_urlencoded",
  "jiff",

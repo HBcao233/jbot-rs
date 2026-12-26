@@ -8,7 +8,7 @@ resolver = "2"
 
 [workspace.dependencies]
 jbot-core = { path = "./jbot-core" }
-jb-core = { path = "../jb-rs/jb-core", version = "0.3.0" }
+jb-core = { git = "https://github.com/HBcao233/jb-rs.git", tag = "v0.3.1" }
 
 grammers-client = { git = "https://codeberg.org/Lonami/grammers.git", rev = "b2840bdc1db78047a874ea9dab8996b566097bc4", default-features = false, features = ["fs", "html"] }
 grammers-session = { git = "https://codeberg.org/Lonami/grammers.git", rev = "b2840bdc1db78047a874ea9dab8996b566097bc4", default-features = false, features = ["sqlite-storage"] }
