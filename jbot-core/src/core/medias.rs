@@ -311,7 +311,15 @@ impl Sender {
             return None;
         };
 
-        let ext = Path::new(url).extension().unwrap().to_string_lossy();
+        let ext = match Path::new(
+            url.split_once('?')
+                .map_or(url.as_str(), |(prefix, _)| prefix),
+        )
+        .extension()
+        {
+            Some(ext) => ext.to_string_lossy(),
+            None => Cow::Borrowed("jpg"),
+        };
         let name = format!("{}_thumb.{}", key, ext);
         let path = match stream_download(&self.wreq_client, url, &name, &[]).await {
             Ok(path) => path,
